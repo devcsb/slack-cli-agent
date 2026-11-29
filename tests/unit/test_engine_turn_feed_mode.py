@@ -30,7 +30,8 @@ def _profile(tmp_path: Path, engine: dict[str, Any]) -> Profile:
 
 
 def _claude(tmp_path: Path) -> ClaudeEngine:
-    return ClaudeEngine(_profile(tmp_path, {"type": "claude", "binary": "claude", "model": "claude-sonnet-5"}), SETTINGS)
+    spec = {"type": "claude", "binary": "claude", "model": "claude-sonnet-5"}
+    return ClaudeEngine(_profile(tmp_path, spec), SETTINGS)
 
 
 def _request(**overrides: Any) -> EngineRequest:
@@ -68,7 +69,7 @@ class Test명령:
         assert cmd[1:4] == ["-p", "--output-format", "json"]
         assert cmd[-2:] == ["--", "안녕"]
 
-    def test_창구가_있으면_입력과_출력을_stream_json_으로_하고_프롬프트를_인자로_넘기지_않는다(self, tmp_path: Path) -> None:
+    def test_창구가_있으면_stream_json_입출력이고_프롬프트는_인자가_아니다(self, tmp_path: Path) -> None:
         engine = _claude(tmp_path)
         cmd = engine.build_command(_request(turn_feed=TurnFeed()))
         for flag in ("--input-format", "--replay-user-messages", "--verbose"):

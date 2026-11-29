@@ -86,8 +86,8 @@ from .capability import (
 from .claude_settings import load_merged_settings, merge_settings
 from .footprint import PayloadFootprint
 from .tool_selection import SUBAGENT_TOOLS, ToolAccess
-from .turn_feed import TASK_NOTIFICATION_ORIGIN
 from .transcript import ClaudeTranscriptReader, claude_project_slug, recover_handoff_over_silence
+from .turn_feed import TASK_NOTIFICATION_ORIGIN
 
 _USAGE_LIMIT_HINTS = (
     "weekly limit", "usage limit", "rate limit",

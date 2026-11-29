@@ -32,9 +32,9 @@ from .instruction_replay import InstructionLedger
 from .tool_selection import ToolAccess, ToolSelection
 
 if TYPE_CHECKING:
-    from .turn_feed import TurnFeed
     from ..config.profile import AgentDefinition, EngineSpec, McpServerSpec, Profile
     from ..config.settings import RuntimeSettings
+    from .turn_feed import TurnFeed
 
 
 class ElapsedSource(StrEnum):
