@@ -34,6 +34,7 @@ from .tool_selection import ToolAccess, ToolSelection
 if TYPE_CHECKING:
     from ..config.profile import AgentDefinition, EngineSpec, McpServerSpec, Profile
     from ..config.settings import RuntimeSettings
+    from .followup import FollowupStream
     from .turn_feed import TurnFeed
 
 
@@ -505,6 +506,9 @@ class EngineResponse:
     #: The answer a later result in the same process rewrote, because a
     #: message written in arrived after it. None when nothing was rewritten.
     superseded_body: str | None = None
+    #: Results still to come from the same process, set when it was left
+    #: running for background tasks after this answer.
+    followups: FollowupStream | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         # Type annotations alone stop nobody at runtime, and this field is what

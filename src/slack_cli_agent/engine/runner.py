@@ -12,7 +12,9 @@ they don't need to know whether a switch happened.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import functools
 import logging
 import os
 import subprocess
@@ -50,11 +52,13 @@ from .capability import (
     ToolRestriction,
 )
 from .environment import EngineEnvironmentPolicy, turn_budget_env
+from .followup import FollowupStream
 from .stream import run_streaming, run_streaming_fed
 from .switcher import EngineSwitcher
 
 if TYPE_CHECKING:
     from ..config.profile import AgentDefinition
+    from .turn_feed import TurnFeed
 
 SubprocessRunner = Callable[..., Any]
 
@@ -337,14 +341,35 @@ class EngineRunner:
         else:
             # An inherited value would point the hook at another call's file.
             source.pop(KNOWLEDGE_FILE_ENV, None)
+        response: EngineResponse | None = None
         try:
-            return self._run_attempts(engine, request, policy, source, timeout)
+            response = self._run_attempts(engine, request, policy, source, timeout)
+            return response
         finally:
             if knowledge_file is not None:
-                try:
-                    knowledge_file.unlink()
-                except OSError:
-                    pass
+                remove = functools.partial(_remove_quietly, knowledge_file)
+                # The Stop hook of each later turn in the same process reads it.
+                if response is not None and response.followups is not None:
+                    response.followups.on_exit(remove)
+                else:
+                    remove()
+
+    @staticmethod
+    def _continue_or_end(
+        engine: Engine, attempt: EngineRequest, feed: TurnFeed, response: EngineResponse,
+    ) -> EngineResponse:
+        """Hands the still-running process to the caller with a good answer;
+        ends it otherwise, since nobody would read what it posts."""
+        if not response.ok:
+            feed.kill()
+            return response
+
+        def parse(output: str) -> EngineResponse:
+            return dataclasses.replace(
+                engine.parse(output, "", 0), engine=engine.name, model_asked=attempt.model or "",
+            )
+
+        return dataclasses.replace(response, followups=FollowupStream(feed, parse))
 
     def _run_attempts(
         self, engine: Engine, request: EngineRequest, policy: EngineEnvironmentPolicy,
@@ -412,6 +437,8 @@ class EngineRunner:
             if feed is not None and not response.ok:
                 # Messages this attempt took in got no answer; they stay queued.
                 feed.discard()
+            if feed is not None and feed.handed_over:
+                response = self._continue_or_end(engine, attempt, feed, response)
             # Some engines (Codex) never report their own elapsed time.
             # Only fill in the runner's wall-clock value when the engine left it
             # unknown; an engine-reported value is more precise (it can exclude
@@ -1148,6 +1175,11 @@ class FallbackEngine(Engine):
         if required.downgraded(unmet):
             return f" 다만 {axes} 은 이 엔진이 보장하지 못해 완화 기록을 남기고 실행한다."
         return f" 다만 {axes} 을 요구한 요청은 이 엔진에서 실행되지 않는다."
+
+
+def _remove_quietly(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink()
 
 
 def _write_review_knowledge(text: str) -> Path | None:

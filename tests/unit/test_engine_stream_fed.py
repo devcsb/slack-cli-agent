@@ -87,7 +87,8 @@ for _ in sys.stdin:
     pass
 time.sleep(later)
 print(json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": []}), flush=True)
-print(json.dumps({"type": "result", "result": "후속", "origin": {"kind": "task-notification"}}, ensure_ascii=False), flush=True)
+notice = {"type": "result", "result": "후속", "origin": {"kind": "task-notification"}}
+print(json.dumps(notice, ensure_ascii=False), flush=True)
 """
 
 

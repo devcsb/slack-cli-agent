@@ -18,6 +18,7 @@ from slack_cli_agent.engine.environment import EngineEnvironmentPolicy
 from slack_cli_agent.engine.runner import EngineRunner
 from slack_cli_agent.engine.tool_selection import ToolSelection
 from slack_cli_agent.engine.turn_feed import TurnFeed
+from slack_cli_agent.guard.finish_review import KNOWLEDGE_FILE_ENV
 
 SETTINGS = RuntimeSettings()
 
@@ -162,3 +163,46 @@ class Test실행경로:
         runner.run(_claude(tmp_path), replace(_request(), turn_feed=feed))
         assert fed == []
         assert len(plain) == 1
+
+
+class Test후속_실행:
+    def _runner(self, stdout: str, handed_over: bool, removed: list[str]) -> EngineRunner:
+        def run_fed(cmd, cwd, timeout, env, feed, first_input, on_stdout_line=None):
+            feed.attach(first_input, lambda _l: None, lambda: None)
+            removed.append(env.get(KNOWLEDGE_FILE_ENV, ""))
+            if handed_over:
+                feed.hand_over(lambda: feed.mark_exited())
+            else:
+                feed.mark_exited()
+            return type("C", (), {"stdout": stdout, "stderr": "", "returncode": 0})()
+
+        return EngineRunner(SETTINGS, fed_runner=run_fed, environment_policy=_Pass())
+
+    def test_넘겨받은_프로세스의_알림_결과를_답으로_읽는다(self, tmp_path: Path) -> None:
+        paths: list[str] = []
+        runner = self._runner(_lines(_result("착수")), True, paths)
+        feed = TurnFeed(followup=True)
+        response = runner.run(_claude(tmp_path), _request(turn_feed=feed, review_knowledge="지식"))
+        assert response.body == "착수"
+        assert response.followups is not None
+        assert Path(paths[0]).exists()
+        feed.on_line(json.dumps(_result("후속", origin={"kind": "task-notification"})))
+        followup = response.followups.next(1.0)
+        assert followup is not None and followup.body == "후속"
+        response.followups.close()
+        assert not Path(paths[0]).exists()
+
+    def test_끝난_프로세스면_후속이_없고_지식_파일을_바로_지운다(self, tmp_path: Path) -> None:
+        paths: list[str] = []
+        runner = self._runner(_lines(_result("답")), False, paths)
+        response = runner.run(_claude(tmp_path), _request(turn_feed=TurnFeed(followup=True), review_knowledge="지식"))
+        assert response.followups is None
+        assert not Path(paths[0]).exists()
+
+    def test_넘겨받았어도_실패한_답이면_프로세스를_끝낸다(self, tmp_path: Path) -> None:
+        paths: list[str] = []
+        runner = self._runner(_lines({"type": "system"}), True, paths)
+        feed = TurnFeed(followup=True)
+        response = runner.run(_claude(tmp_path), _request(turn_feed=feed))
+        assert not response.ok and response.followups is None
+        assert feed.exited
