@@ -178,3 +178,16 @@ def test_후속을_기다리는_동안_답한_요청으로_표시하고_끝나�
     pipeline.handle(make_ctx())
     assert seen == [True]
     assert not answered.answered("C1", "1700000001.000100")
+
+
+def test_켜져_있으면_지침에_대기_한도를_분으로_넘긴다() -> None:
+    runner = _BackgroundRunner("답", [])
+    pipeline, parts = _build(runner, FollowupPolicy(wait_sec=1800.0, max_posts=3))
+    pipeline.handle(make_ctx())
+    assert {c.followup_wait_min for c in parts["composer"].contexts} == {30}
+
+
+def test_꺼져_있으면_지침에_넘기지_않는다() -> None:
+    pipeline, parts = build_pipeline(responses=[ok_response("답")])
+    pipeline.handle(make_ctx())
+    assert {c.followup_wait_min for c in parts["composer"].contexts} == {0}

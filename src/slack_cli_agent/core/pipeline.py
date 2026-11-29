@@ -1631,6 +1631,7 @@ class RequestPipeline:
             missed_files=ctx.missed_files,
             watch_run_id=run_id,
             watch_out_dir=str(self._watch_results.result_dir),
+            followup_wait_min=round(self._followup.wait_sec / 60) if self._followup is not None else 0,
             airflow_admin=bool(ctx.user) and ctx.user in airflow_admins(config),
             operator=operator,
             operator_full=principal.delegated or (operator and bool(config and config.operator_full)),

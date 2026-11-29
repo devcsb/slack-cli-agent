@@ -117,6 +117,8 @@ class CompositionContext:
     watch_out_dir: str = ""
     """Directory the background result goes in. Absolute, and the same value
     the reader uses: a mismatch would silently stop every watch."""
+    #: The follow-up wait in minutes when follow-up results are on, else 0.
+    followup_wait_min: int = 0
     postmortem: bool = False
     debug_trace: bool = False
     format_review: bool = False
@@ -815,6 +817,9 @@ class WatchSection(PromptSection):
         background = "" if ctx.request_header else self.background_note(ctx)
         if background:
             text += "\n\n" + background
+        if ctx.followup_wait_min > 0:
+            followup = library.text("FOLLOWUP_NOTE", keep_slots=("FOLLOWUP_WAIT_MIN",))
+            text += "\n\n" + followup.replace("<<FOLLOWUP_WAIT_MIN>>", str(ctx.followup_wait_min))
         return text
 
     def background_note(self, ctx: CompositionContext) -> str:

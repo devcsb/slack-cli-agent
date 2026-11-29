@@ -68,6 +68,7 @@ def prompts_dir(tmp_path: Path) -> Path:
         "watch_note": "지켜보기 안내",
         "watch_check_note": "확인만 하는 안내",
         "watch_background_note": "결과 파일 <<WATCH_RUN_ID>> 안내",
+        "followup_note": "후속 안내 <<FOLLOWUP_WAIT_MIN>>분",
         "chat_guide_normal": "보통 채널 안내",
     }.items():
         write(d / f"{name}.md", body)
@@ -401,6 +402,7 @@ class TestPromptLibraryDefaultsFallback:
             "WATCH_NOTE",
             "WATCH_CHECK_NOTE",
             "WATCH_BACKGROUND_NOTE",
+            "FOLLOWUP_NOTE",
             "CHAT_GUIDE_ACTIVE",
             "CHAT_GUIDE_NORMAL",
             "CHAT_GUIDE_QUIET",
@@ -433,6 +435,25 @@ class Test감시_확인_턴의_안내:
         본문 = self._조립(library, knowledge, watch_check=True)
         assert "확인만 하는 안내" in 본문
         assert "지켜보기 안내" not in 본문
+
+
+class Test후속_결과_안내:
+    """With follow-up results on, the watch note's "nothing runs after the turn" no longer holds
+    for background tasks, so the turn is told how their results reach the thread."""
+
+    def _조립(self, library: PromptLibrary, knowledge: KnowledgeLoader, **overrides: Any) -> str:
+        composer = SystemPromptComposer(library, knowledge, base_sections())
+        return composer.compose(CompositionContext(principal=OWNER, **overrides))
+
+    def test_켜지면_대기_한도와_함께_안내한다(self, library: PromptLibrary, knowledge: KnowledgeLoader) -> None:
+        본문 = self._조립(library, knowledge, followup_wait_min=30)
+        assert "후속 안내 30분" in 본문
+
+    def test_꺼져_있으면_안내하지_않는다(self, library: PromptLibrary, knowledge: KnowledgeLoader) -> None:
+        assert "후속 안내" not in self._조립(library, knowledge)
+
+    def test_확인_턴에는_안내하지_않는다(self, library: PromptLibrary, knowledge: KnowledgeLoader) -> None:
+        assert "후속 안내" not in self._조립(library, knowledge, followup_wait_min=30, watch_check=True)
 
 
 class Test감시_결과_파일_안내:
