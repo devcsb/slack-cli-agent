@@ -47,6 +47,7 @@ from ..engine.base import (
 from ..engine.capability import EngineCapabilities, ExecutionIsolation
 from ..engine.runner import EngineInvoker
 from ..engine.tool_selection import ToolSelection
+from ..engine.turn_feed import TurnFeed
 from ..guard.base import GuardContext
 from ..guard.figurative import OUT_ENV as FIGURATIVE_OUT_ENV
 from ..guard.figurative import FigurativeGuard, read_precomputed
@@ -90,6 +91,7 @@ from ..prompt.sections import (
     TurnTierSection,
     flow_applies,
     is_silent,
+    render_midturn_message,
     silent_reason,
 )
 from ..reliability.restart import TURN_ID_ENV
@@ -141,6 +143,7 @@ from .pipeline_ports import (
     TranscriptPort,
 )
 from .ports import HandleOutcome
+from .turn_injection import TurnInjection
 from .unposted_render import (
     NOTICE_UNPOSTED_RENDER,
     rendered_and_posted,
@@ -295,6 +298,18 @@ class _RequestScope:
 _REQUEST_SCOPE: ContextVar[_RequestScope | None] = ContextVar("request_scope", default=None)
 
 
+
+def _injectable(running: RequestContext, later: RequestContext) -> bool:
+    """Whether a later message may be written into `running`'s turn: the
+    same person in the same place, with nothing to download first."""
+    return (
+        later.channel == running.channel
+        and later.user == running.user
+        and not later.from_bot
+        and not later.files
+    )
+
+
 class RequestPipeline:
     def __init__(
         self,
@@ -396,6 +411,8 @@ class RequestPipeline:
         # Shared with the caller so both the late-addendum check and the queue see
         # the same consumed-messages record.
         consumption: ThreadConsumption | None = None,
+        # Shared with the worker. None runs each request as its own turn.
+        turn_injection: TurnInjection | None = None,
         watch_queue: WatchJobPort | None = None,
         # Without this the engine gets an empty tool list, which for the Claude
         # CLI means no tools at all.
@@ -516,6 +533,7 @@ class RequestPipeline:
         self._tool_post_merger = tool_post_merger
         self._generated_images = generated_images
         self._consumption = consumption
+        self._turn_injection = turn_injection
         self._watch_queue = watch_queue
         self._tool_policy = tool_policy
         self._execution_policy = execution_policy or ExecutionPolicy()
@@ -872,7 +890,7 @@ class RequestPipeline:
             # preparation from engine startup. The retry overwrites both, so a
             # failed first attempt is booked as pre-engine time.
             engine_start = self._timing_stamp()
-            response = self._invoker.invoke(request)
+            response, taken_in = self._invoke_open_to_thread(ctx, request)
             engine_end = self._timing_stamp()
 
             if not response.ok and self._sessions.should_retry_with_new_session(
@@ -947,7 +965,8 @@ class RequestPipeline:
         ):
             decision = replace(decision, session_id=response.session_id)
 
-        self._sessions.touch(key, ctx.ts)
+        answered_ts = self._answered_through(ctx, taken_in if response.ok else [])
+        self._sessions.touch(key, answered_ts)
         try:
             self._sessions.record_turn(
                 key, decision.session_id,
@@ -981,8 +1000,10 @@ class RequestPipeline:
         # call only rendered, or render what the first call never touched.
         turn_calls: list[EngineResponse] = [response]
         body, previous_body = self._absorb_late_addendum(
-            ctx, scope, decision, request, response, turn_calls,
+            ctx, scope, decision, request, response, turn_calls, since_ts=answered_ts,
         )
+        if previous_body is None:
+            previous_body = response.superseded_body
         body, watch_desc, watch_due_raw = self._apply_guards(
             body, ctx, principal, request, decision, previous_body, turn_calls,
         )
@@ -1650,6 +1671,7 @@ class RequestPipeline:
         request: EngineRequest,
         response: EngineResponse,
         turn_calls: list[EngineResponse] | None = None,
+        since_ts: str | None = None,
     ) -> tuple[str, str | None]:
         # Returns (body to post, previous body). previous_body is None unless a
         # re-run happened — the loss-detection guard only runs when it's set. If the
@@ -1660,7 +1682,7 @@ class RequestPipeline:
             return body, None
         try:
             addendum, addendum_ts = self._late_addendum.check(
-                ctx.channel, ctx.thread_ts, ctx.ts, scope
+                ctx.channel, ctx.thread_ts, since_ts or ctx.ts, scope
             )
         except Exception as exc:  # noqa: BLE001 — a failed pre-send recheck must not discard the answer already produced
             log.warning("발송 전 스레드 재확인 실패 : %s", exc)
@@ -1688,6 +1710,43 @@ class RequestPipeline:
         if self._consumption is not None:
             self._consumption.mark(ctx.thread_ts, addendum_ts)
         return rerun.body, body
+
+    def _invoke_open_to_thread(
+        self, ctx: RequestContext, request: EngineRequest
+    ) -> tuple[EngineResponse, list[RequestContext]]:
+        """The first engine call, open for the length of the call to the
+        same person's later messages on this thread. Returns the response
+        and the messages the turn took in."""
+        if self._turn_injection is None:
+            return self._invoker.invoke(request), []
+        feed = TurnFeed()
+        self._turn_injection.open(
+            ctx.channel, ctx.thread_ts, feed,
+            accept=lambda later: _injectable(ctx, later),
+            render=self._render_injected,
+        )
+        try:
+            response = self._invoker.invoke(replace(request, turn_feed=feed))
+        finally:
+            taken_in = self._turn_injection.close(ctx.channel, ctx.thread_ts)
+        if taken_in:
+            log.info("실행 중 턴이 새 말을 받아들였다 : %s %s", ctx.channel, [c.ts for c in taken_in])
+        return response, taken_in
+
+    def _render_injected(self, later: RequestContext) -> str:
+        raw_text = str((later.extra or {}).get("raw_text") or later.text)
+        tagged = self._transcript.tag_current(
+            CurrentMessage(ts=later.ts, user=later.user, raw_text=raw_text, body=later.text)
+        )
+        return render_midturn_message(tagged)
+
+    def _answered_through(self, ctx: RequestContext, taken_in: list[RequestContext]) -> str:
+        """The latest message this answer covers. Messages the turn took in
+        count as answered, so the pre-post recheck starts after them."""
+        latest = max([ctx.ts, *(c.ts for c in taken_in)], key=float)
+        if taken_in and self._consumption is not None:
+            self._consumption.mark(ctx.thread_ts, latest)
+        return latest
 
     def _rerun_mentioned_silence(
         self,

@@ -1056,6 +1056,18 @@ REQUEST_HEADER_TITLE = "[이 요청의 값. 사람이 쓴 말이 아니라 봇�
 #: match it to tell such a message from a new request.
 MIDTURN_MESSAGE_TITLE = "[작업하는 동안 이 스레드에 새로 달린 말]"
 
+#: Closes such a message. The CLI can take it in after the final answer is
+#: already written; that answer is then replaced by the next one, not posted.
+MIDTURN_MESSAGE_NOTE = (
+    "하던 작업에 이 말을 반영한다. 최종 답을 이미 다 썼다면 그 답은 아직 올라가지 않았다. "
+    "그 답 전체와 이 말에 대한 답을 합쳐 다시 쓴다."
+)
+
+
+def render_midturn_message(tagged: str) -> str:
+    """A message for a running turn, from the speaker-headed body."""
+    return f"{MIDTURN_MESSAGE_TITLE}\n{tagged}\n\n{MIDTURN_MESSAGE_NOTE}"
+
 
 def render_request_header(ctx: CompositionContext) -> str:
     """The per-request values that used to sit in the system prompt, as a

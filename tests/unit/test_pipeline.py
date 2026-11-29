@@ -82,6 +82,9 @@ class FakeTranscriptBuilder:
         )
         return ""
 
+    def tag_current(self, current: Any) -> str:
+        return f"[00:00:00 {current.user}]\n{current.body}"
+
     def with_history(self, transcript: str, current: Any) -> str:
         self.current = current
         # Mirrors the real builder: the head is put on here, so a pipeline that

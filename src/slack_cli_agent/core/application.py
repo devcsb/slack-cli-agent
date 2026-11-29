@@ -265,6 +265,7 @@ from .spawn import ThreadTaskSpawner
 from .sweeplog import SweepLog
 from .thread_ledger import ThreadLedger
 from .timezones import KST
+from .turn_injection import TurnInjection
 from .unregistered import UnregisteredNoticeLog
 from .usage_check import UsageCheck, run_command
 from .worker import Worker
@@ -420,6 +421,9 @@ class Application:
         # Pre-send recheck and the send queue must see the same consumption
         # record, or the recheck absorbs a message the queue then resends.
         self.consumption = ThreadConsumption()
+        # One registry for the pipeline that opens a running turn and the
+        # worker that offers it the thread's new requests.
+        self.turn_injection = TurnInjection() if self._settings.inject_running_turn else None
         # Worker and the state snapshot must share this counter, or the
         # state file always reports 0 in-flight.
         self.inflight = InflightCounter()
@@ -1094,6 +1098,7 @@ class Application:
                     audit=self.audit().record,
                 ),
                 consumption=self.consumption,
+                turn_injection=self.turn_injection,
                 watch_queue=self.watch_jobs(),
                 watch_results=self.watch_results(),
                 response_archive=self.response_archive(),
@@ -1973,6 +1978,7 @@ class Application:
             watch_jobs=self.watch_jobs(),
             admin=self._admin_admission(),
             slots=self.concurrency_slots(),
+            turn_injection=self.turn_injection,
         )
         # A marker from before this process started was for the restart
         # that produced it; following it again would loop.
