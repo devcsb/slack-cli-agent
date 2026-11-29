@@ -61,6 +61,7 @@ from ..guard.pretool import (
     scan_guard,
     serial_read_guard,
     sleep_poll_guard,
+    sync_agent_guard,
     turn_budget,
     wrapper_bypass_guard,
 )
@@ -376,6 +377,12 @@ _GUARD_HOOK_SETTINGS: dict[str, Any] = {
                     # wrapper blocks come back.
                     {"type": "command", "command": _hook_command(wrapper_bypass_guard.HOOK_SCRIPT)},
                 ],
+            },
+            # Keeps subagents synchronous on a turn that allows background
+            # tasks (guard/pretool/sync_agent_guard).
+            {
+                "matcher": "Agent|Task",
+                "hooks": [{"type": "command", "command": _hook_command(sync_agent_guard.HOOK_SCRIPT)}],
             },
             # Every tool: denies a read-only call after a run of responses that
             # each made one read-only call (guard/pretool/serial_read_guard).

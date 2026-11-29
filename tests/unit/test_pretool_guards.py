@@ -33,6 +33,7 @@ from slack_cli_agent.guard.pretool import (
     restart_guard,
     scan_guard,
     sleep_poll_guard,
+    sync_agent_guard,
     turn_budget,
 )
 
@@ -843,3 +844,47 @@ class TestSleepPollGuard:
         log = tmp_path / "sp.jsonl"
         run_hook(sleep_poll_guard.HOOK_SCRIPT, self._bash(self.WAIT_PY), {"SLEEP_POLL_GUARD_LOG": str(log)})
         assert "range(90)" in json.loads(log.read_text(encoding="utf-8").strip())["command"]
+
+
+class TestSyncAgentGuard:
+    """With background tasks allowed for follow-up results, an Agent call that
+    leaves run_in_background out starts async and the first answer would only
+    say the agent is still running."""
+
+    OPEN: ClassVar[dict[str, str]] = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": ""}
+
+    @staticmethod
+    def _agent(**extra: Any) -> dict[str, Any]:
+        return {"tool_name": "Agent", "session_id": "sa", "tool_input": {"prompt": "조사", **extra}}
+
+    def test_백그라운드가_열린_턴에서_비동기로_부르면_막는다(self) -> None:
+        result, proc = run_hook(sync_agent_guard.HOOK_SCRIPT, self._agent(), self.OPEN)
+        assert proc.returncode == 0
+        assert result is not None
+        assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "run_in_background" in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def test_백그라운드로_부르면_막는다(self) -> None:
+        result, _ = run_hook(sync_agent_guard.HOOK_SCRIPT, self._agent(run_in_background=True), self.OPEN)
+        assert result is not None
+
+    def test_명시적으로_동기면_통과한다(self) -> None:
+        result, _ = run_hook(sync_agent_guard.HOOK_SCRIPT, self._agent(run_in_background=False), self.OPEN)
+        assert result is None
+
+    def test_백그라운드가_꺼진_턴에서는_통과한다(self) -> None:
+        env = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+        result, _ = run_hook(sync_agent_guard.HOOK_SCRIPT, self._agent(), env)
+        assert result is None
+
+    def test_다른_도구는_통과한다(self) -> None:
+        payload = {"tool_name": "Bash", "tool_input": {"command": "ls", "run_in_background": True}}
+        result, _ = run_hook(sync_agent_guard.HOOK_SCRIPT, payload, self.OPEN)
+        assert result is None
+
+    def test_엔진_훅_설정에_들어_있다(self) -> None:
+        from slack_cli_agent.engine.claude import guard_hook_settings
+
+        groups = guard_hook_settings()["hooks"]["PreToolUse"]
+        commands = [h["command"] for g in groups if g["matcher"] == "Agent|Task" for h in g["hooks"]]
+        assert any("sync_agent_guard.py" in c for c in commands)

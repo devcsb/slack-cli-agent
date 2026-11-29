@@ -418,9 +418,10 @@ class TestClaudeEngineBuildCommand:
         engine = ClaudeEngine(profile, SETTINGS)
         cmd = engine.build_command(request(progress_log=tmp_path / "p.log"))
         실린것 = json.loads(cmd[cmd.index("--settings") + 1])
-        # operator hook + progress hook + Bash guard group + repeated-single-lookup guard
-        assert len(실린것["hooks"]["PreToolUse"]) == 4
+        # operator hook + progress hook + Bash guard + Agent guard + repeated-single-lookup guard
+        assert len(실린것["hooks"]["PreToolUse"]) == 5
         assert any(g["matcher"] == "Bash" for g in 실린것["hooks"]["PreToolUse"])
+        assert any(g["matcher"] == "Agent|Task" for g in 실린것["hooks"]["PreToolUse"])
 
     @staticmethod
     def 덧씌움을_쓴다(profile, 수준: str, 내용: dict) -> None:
