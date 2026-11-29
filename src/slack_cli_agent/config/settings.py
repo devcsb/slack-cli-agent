@@ -295,7 +295,9 @@ class RuntimeSettings:
     # task ends.
     followup_background_results: bool = False
     # How long the pipeline waits for those results before ending the process.
-    followup_wait_sec: float = 1800.0
+    # Kept under the CLI's own background wait ceiling (CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS,
+    # 600000 by default), after which the CLI stops the tasks itself.
+    followup_wait_sec: float = 540.0
     # Follow-up posts per request; the process is ended at the limit.
     followup_max_posts: int = 3
     # True 면 Stop 훅이 계획의 확인 기준(checks)과 이번 턴 결과를 대조한다. plan_intake 가 켜져

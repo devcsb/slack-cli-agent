@@ -8,6 +8,7 @@ from typing import Any, ClassVar
 
 from test_pipeline import build_pipeline, make_ctx, ok_response
 
+from slack_cli_agent.config.settings import RuntimeSettings
 from slack_cli_agent.core.followup_turns import FollowupPolicy
 from slack_cli_agent.core.pipeline import NOTICE_FOLLOWUP_TIMEOUT
 from slack_cli_agent.engine.base import Engine, EngineRequest, EngineResponse
@@ -191,3 +192,10 @@ def test_꺼져_있으면_지침에_넘기지_않는다() -> None:
     pipeline, parts = build_pipeline(responses=[ok_response("답")])
     pipeline.handle(make_ctx())
     assert {c.followup_wait_min for c in parts["composer"].contexts} == {0}
+
+
+def test_기본_대기_시간은_CLI_의_백그라운드_대기_상한보다_짧다() -> None:
+    """After stdin closes the claude CLI waits on background tasks for at most
+    CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS, 600000 by default. A longer wait here
+    only sees the CLI stop the tasks first."""
+    assert RuntimeSettings().followup_wait_sec < 600
