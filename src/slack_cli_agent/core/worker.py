@@ -28,6 +28,7 @@ from ..reliability.restart import APPLY_HOLD_MAX_SEC, APPLY_REQUESTER_GRACE_SEC,
 from ..reliability.watchjobs import ActiveWatchPort
 from ..slack.reactions import ReactionMarker
 from .slots import ConcurrencySlots, SlotToken, ThreadSlots
+from .followup_turns import AnsweredRequests
 from .turn_injection import TurnInjection
 
 _Mark = Callable[[str, str], None]
@@ -65,9 +66,13 @@ class Worker:
         # Shared with the pipeline. None leaves requests on a busy thread
         # waiting for their own turn.
         turn_injection: TurnInjection | None = None,
+        # Shared with the pipeline: requests already answered while it waits
+        # on follow-up results.
+        answered: AnsweredRequests | None = None,
     ) -> None:
         self._queue = queue
         self._turn_injection = turn_injection
+        self._answered = answered
         self._slots = slots
         self._handler = handler
         self._heartbeat = heartbeat
@@ -554,6 +559,11 @@ class Worker:
 
         return CatchupReport(missed=accepted, skipped=report.skipped, unchecked_channels=report.unchecked_channels)
 
+    def _finish_on_shutdown(self, job: Job) -> None:
+        if self._queue.complete(job.id, True, "", lease=job.lease):
+            self._markers.clear_processing(job.context.channel, job.context.ts)
+            self._markers.mark_done(job.context.channel, job.context.ts)
+
     def shutdown(self) -> None:
         # Looked up before _running is cleared: it reads the running set.
         requester = self._requester_job()
@@ -574,9 +584,11 @@ class Worker:
                     job.context.key,
                     self._requester_grace_sec,
                 )
-                if self._queue.complete(job.id, True, "", lease=job.lease):
-                    self._markers.clear_processing(job.context.channel, job.context.ts)
-                    self._markers.mark_done(job.context.channel, job.context.ts)
+                self._finish_on_shutdown(job)
+                continue
+            if self._answered is not None and self._answered.answered(job.context.channel, job.context.ts):
+                log.warning("답을 올린 뒤 후속 결과를 기다리던 요청을 종료 처리한다 : %s", job.context.key)
+                self._finish_on_shutdown(job)
                 continue
             if not self._queue.requeue(job.id, lease=job.lease):
                 continue

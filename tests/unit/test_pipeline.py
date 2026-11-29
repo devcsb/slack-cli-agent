@@ -410,6 +410,7 @@ def build_pipeline(
     post_corrector: Any = None,
     figurative_env: Any = None,
     followup: Any = None,
+    answered: Any = None,
 ):
     access = FakeAccessPolicy()
     transcript = FakeTranscriptBuilder()
@@ -483,6 +484,8 @@ def build_pipeline(
         extra_kwargs["figurative_env"] = figurative_env
     if followup is not None:
         extra_kwargs["followup"] = followup
+    if answered is not None:
+        extra_kwargs["answered"] = answered
     extra_kwargs.setdefault(
         "watch_results",
         WatchResultReader((tmp_path or Path("/tmp")) / ".watch-out"),

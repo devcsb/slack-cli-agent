@@ -153,3 +153,28 @@ def test_처리_중_예외가_나면_남은_프로세스를_끝낸다() -> None:
     outcome = pipeline.handle(make_ctx())
     assert not outcome.ok
     assert runner.feeds[0].exited
+
+
+def test_후속을_기다리는_동안_답한_요청으로_표시하고_끝나면_지운다() -> None:
+    from slack_cli_agent.core.followup_turns import AnsweredRequests
+
+    answered = AnsweredRequests()
+    seen: list[bool] = []
+
+    def parse(output: str) -> EngineResponse:
+        seen.append(answered.answered("C1", "1700000001.000100"))
+        return _parse(output)
+
+    runner = _BackgroundRunner("착수했습니다", ["작업 결과입니다"])
+    original = runner.run
+
+    def run(engine: Engine, request: EngineRequest) -> EngineResponse:
+        response = original(engine, request)
+        assert response.followups is not None
+        return replace(response, followups=FollowupStream(runner.feeds[0], parse))
+
+    runner.run = run  # type: ignore[method-assign]
+    pipeline, _ = _build(runner, answered=answered)
+    pipeline.handle(make_ctx())
+    assert seen == [True]
+    assert not answered.answered("C1", "1700000001.000100")

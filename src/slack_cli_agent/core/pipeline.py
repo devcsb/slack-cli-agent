@@ -121,7 +121,7 @@ from ..slack.transcript import CurrentMessage
 from .channel_kind import is_direct_message_channel
 from .context import RequestContext
 from .errors import ConfigError
-from .followup_turns import FollowupPolicy, GatedInvoker, LiveSessions
+from .followup_turns import AnsweredRequests, FollowupPolicy, GatedInvoker, LiveSessions
 from .handoff_claim import find_handoff_claim, handoff_claim_unbacked
 from .intake_ack import IntakeAck
 from .markers import (
@@ -440,6 +440,8 @@ class RequestPipeline:
         # Set to post results a turn's background tasks produce after its
         # answer. None waits for the process to end before answering.
         followup: FollowupPolicy | None = None,
+        # Shared with the worker. Marked while follow-ups are awaited.
+        answered: AnsweredRequests | None = None,
         watch_queue: WatchJobPort | None = None,
         # Without this the engine gets an empty tool list, which for the Claude
         # CLI means no tools at all.
@@ -562,6 +564,7 @@ class RequestPipeline:
         self._consumption = consumption
         self._turn_injection = turn_injection
         self._followup = followup
+        self._answered = answered
         if followup is not None:
             self._live_sessions = LiveSessions()
             self._invoker = GatedInvoker(self._invoker, self._live_sessions, followup.wait_sec)
@@ -594,7 +597,13 @@ class RequestPipeline:
         turn = _FOLLOWUP_TURN.get()
         if turn is not None:
             if outcome.ok:
-                self._drain_followups(turn)
+                if self._answered is not None:
+                    self._answered.mark(ctx.channel, ctx.ts)
+                try:
+                    self._drain_followups(turn)
+                finally:
+                    if self._answered is not None:
+                        self._answered.discard(ctx.channel, ctx.ts)
             else:
                 turn.stream.close()
         return outcome

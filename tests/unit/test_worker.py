@@ -640,6 +640,38 @@ class TestShutdown:
         thread.join(timeout=2)
 
 
+    def test_답을_이미_올리고_후속을_기다리던_작업은_되돌리지_않고_끝낸다(self, database) -> None:
+        from slack_cli_agent.core.followup_turns import AnsweredRequests
+
+        release = threading.Event()
+        entered = threading.Event()
+        answered = AnsweredRequests()
+
+        @dataclass
+        class WaitingHandler:
+            def handle(self, ctx: RequestContext) -> HandleOutcome:
+                answered.mark(ctx.channel, ctx.ts)
+                entered.set()
+                release.wait(timeout=5)
+                return HandleOutcome(ok=True)
+
+        worker, queue, client = make_worker(database=database, handler=WaitingHandler())
+        worker._answered = answered
+        queue.enqueue(ctx("1.1"))
+
+        thread = threading.Thread(target=worker.run_once)
+        thread.start()
+        assert entered.wait(timeout=2)
+
+        worker.shutdown()
+
+        assert queue.counts() == {"COMPLETED": 1}
+        assert ("add", "C1", "1.1", "white_check_mark") in client.calls
+
+        release.set()
+        thread.join(timeout=2)
+
+
 class Test대표건이_걸러져도_묻힌_건은_따라간다:
     def test_이미_대기중인_대표건에_묻힌_건도_같은_표식을_받는다(self, database) -> None:
         """Dropping buried requests when the leader is filtered leaves them unmarked, so catch-up re-picks them."""

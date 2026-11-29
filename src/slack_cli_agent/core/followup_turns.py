@@ -69,6 +69,28 @@ class LiveSessions:
         return not held.ended.wait(wait_sec)
 
 
+class AnsweredRequests:
+    """Requests whose answer is posted while the pipeline still waits on
+    follow-up results. Shared with the worker: on shutdown such a request
+    is finished, since requeueing it would answer it a second time."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._keys: set[tuple[str, str]] = set()
+
+    def mark(self, channel: str, ts: str) -> None:
+        with self._lock:
+            self._keys.add((channel, ts))
+
+    def discard(self, channel: str, ts: str) -> None:
+        with self._lock:
+            self._keys.discard((channel, ts))
+
+    def answered(self, channel: str, ts: str) -> bool:
+        with self._lock:
+            return (channel, ts) in self._keys
+
+
 class GatedInvoker(EngineInvoker):
     def __init__(self, inner: EngineInvoker, live: LiveSessions, wait_sec: float) -> None:
         self._inner = inner
@@ -87,4 +109,4 @@ class GatedInvoker(EngineInvoker):
         return getattr(self._inner, name)
 
 
-__all__ = ["SESSION_BUSY", "FollowupPolicy", "GatedInvoker", "LiveSessions"]
+__all__ = ["SESSION_BUSY", "AnsweredRequests", "FollowupPolicy", "GatedInvoker", "LiveSessions"]
