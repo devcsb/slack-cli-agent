@@ -21,13 +21,14 @@ from ..core.context import RequestContext
 from ..core.lifecycle import InflightCounter, InflightRegistry
 from ..core.ports import HandleOutcome, RequestHandler
 from ..jobs.heartbeat import WorkerHeartbeat
-from ..jobs.ports import Job, JobQueue, ReclaimResult
+from ..jobs.ports import Job, JobQueue, ReclaimResult, ThreadBacklog
 from ..reliability.catchup import CatchupReport, RetryStatus
 from ..reliability.ports import CatchupPort
 from ..reliability.restart import APPLY_HOLD_MAX_SEC, APPLY_REQUESTER_GRACE_SEC, ApplyRequest
 from ..reliability.watchjobs import ActiveWatchPort
 from ..slack.reactions import ReactionMarker
 from .slots import ConcurrencySlots, SlotToken, ThreadSlots
+from .turn_injection import TurnInjection
 
 _Mark = Callable[[str, str], None]
 
@@ -61,8 +62,12 @@ class Worker:
         # Shared with the ingress reviews so the two together stay under max_concurrent.
         # None keeps the cap inside this process.
         slots: ConcurrencySlots | None = None,
+        # Shared with the pipeline. None leaves requests on a busy thread
+        # waiting for their own turn.
+        turn_injection: TurnInjection | None = None,
     ) -> None:
         self._queue = queue
+        self._turn_injection = turn_injection
         self._slots = slots
         self._handler = handler
         self._heartbeat = heartbeat
@@ -236,6 +241,8 @@ class Worker:
             target=self._heartbeat_loop, args=(job.id, job.lease, stop_event), daemon=True
         )
         beat.start()
+        offered: dict[str, int] = {}
+        injector = self._start_injector(context, stop_event, offered)
         try:
             # Only the actual handling counts as in-flight — claiming and
             # recording completion are quick, and it's the handling that shutdown
@@ -247,6 +254,9 @@ class Worker:
         finally:
             stop_event.set()
             beat.join()
+            if injector is not None:
+                injector.join()
+        self._absorb_taken_in(job, outcome, offered)
 
         with self._lock:
             still_running = self._running.pop(job.id, None) is not None
@@ -256,6 +266,47 @@ class Worker:
             return
 
         self._finish(job, context, outcome)
+
+    def _start_injector(
+        self, context: RequestContext, stop_event: threading.Event, offered: dict[str, int]
+    ) -> threading.Thread | None:
+        if self._turn_injection is None or not isinstance(self._queue, ThreadBacklog):
+            return None
+        thread = threading.Thread(
+            target=self._inject_loop, args=(context, stop_event, offered), daemon=True
+        )
+        thread.start()
+        return thread
+
+    def _inject_loop(
+        self, context: RequestContext, stop_event: threading.Event, offered: dict[str, int]
+    ) -> None:
+        injection, backlog = self._turn_injection, self._queue
+        assert injection is not None and isinstance(backlog, ThreadBacklog)
+        while not stop_event.wait(self._settings.inject_poll_sec):
+            try:
+                for queued in backlog.queued_on_thread(context.channel, context.thread_ts):
+                    if queued.context.ts in offered:
+                        continue
+                    if injection.offer(queued.context):
+                        offered[queued.context.ts] = queued.id
+                        log.info("실행 중 턴에 새 요청을 넘겼다 : %s:%s", context.channel, queued.context.ts)
+            except Exception:
+                log.warning("실행 중 턴에 넘길 요청 조회 실패", exc_info=True)
+
+    def _absorb_taken_in(self, job: Job, outcome: HandleOutcome, offered: dict[str, int]) -> None:
+        """Closes the requests the turn took in so they are not answered
+        again, and gives them the representative's mark. On a failed turn
+        they stay queued and get their own turn."""
+        if self._turn_injection is None or not isinstance(self._queue, ThreadBacklog):
+            return
+        context = job.context
+        taken = self._turn_injection.take_consumed(context.channel, context.thread_ts)
+        ids = [offered[c.ts] for c in taken if c.ts in offered]
+        if not outcome.ok or not ids:
+            return
+        absorbed = self._queue.absorb(ids, "실행 중 턴에 흡수됨")
+        self._bury_behind(job, absorbed)
 
     def run_forever(self, should_stop: Callable[[], bool]) -> None:
         # Sleeps on an empty queue so this doesn't busy-poll SQLite; checks should_stop

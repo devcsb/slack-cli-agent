@@ -1139,3 +1139,53 @@ class TestRunOnceSilentReason:
         assert queue.counts() == {"COMPLETED": 1}
         assert ("add", "C1", "1.1", "bow") in client.calls
         assert ("add", "C1", "1.1", "zipper_mouth_face") not in client.calls
+
+
+class TestRunningTurnInjection:
+    """실행 중 턴에 같은 스레드의 새 요청을 넘기고, 그 턴이 받아들인 요청은 따로 답하지 않는다."""
+
+    def _run(self, database, ok: bool):
+        import json as _json
+
+        from slack_cli_agent.core.turn_injection import TurnInjection
+        from slack_cli_agent.core.worker import Worker
+        from slack_cli_agent.engine.turn_feed import TurnFeed
+
+        injection = TurnInjection()
+        lines: list[str] = []
+        holder: dict[str, Any] = {}
+
+        class Handler:
+            def handle(self, context: RequestContext) -> HandleOutcome:
+                feed = TurnFeed()
+                feed.attach("첫 질문", lines.append, lambda: None)
+                injection.open(context.channel, context.thread_ts, feed, lambda c: True, lambda c: c.text)
+                holder["queue"].enqueue(RequestContext(
+                    channel="C1", user="U1", ts="1.2", thread_ts="1.1", text="추가 지시",
+                ))
+                deadline = time.monotonic() + 5
+                while len(lines) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                feed.on_line(_json.dumps({"type": "user", "isReplay": True,
+                                          "message": {"content": [{"type": "text", "text": "추가 지시"}]}}))
+                injection.close(context.channel, context.thread_ts)
+                return HandleOutcome(ok=ok, failure="" if ok else "실패")
+
+        settings = RuntimeSettings(heartbeat_interval_sec=0.01, inject_poll_sec=0.01)
+        worker, queue, client = make_worker(database=database, handler=Handler(), settings=settings)
+        assert isinstance(worker, Worker)
+        worker._turn_injection = injection
+        holder["queue"] = queue
+        queue.enqueue(ctx("1.1"))
+        worker.run_once()
+        return queue, client, lines
+
+    def test_받아들인_요청은_흡수_완료되고_완료_표식이_달린다(self, database) -> None:
+        queue, client, lines = self._run(database, ok=True)
+        assert len(lines) == 2
+        assert queue.pending() == []
+        assert ("add", "C1", "1.2", "white_check_mark") in client.calls
+
+    def test_턴이_받아들였어도_처리가_실패하면_대기로_남는다(self, database) -> None:
+        queue, _, _ = self._run(database, ok=False)
+        assert [job.context.ts for job in queue.pending()] == ["1.2"]

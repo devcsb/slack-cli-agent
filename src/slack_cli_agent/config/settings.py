@@ -285,6 +285,11 @@ class RuntimeSettings:
     # True 면 plan_intake 와 함께일 때 계획 주입에 기대 결과·가정·확인 기준도
     # 싣는다(짧은 계획 포함). 모델 입력이 바뀐다. SCA_PLAN_INTAKE_INJECT 로 넘어간다.
     plan_intake_inject: bool = False
+    # True: a request posted on a thread while its turn runs is written into
+    # that running engine turn instead of waiting for its own turn. claude only.
+    inject_running_turn: bool = False
+    # How often the worker looks for such requests while a turn runs.
+    inject_poll_sec: float = 1.0
     # True 면 Stop 훅이 계획의 확인 기준(checks)과 이번 턴 결과를 대조한다. plan_intake 가 켜져
     # 있어야 효과가 있다. 엔진에는 SCA_PLAN_INTAKE_CHECK 로 넘어간다.
     plan_intake_check: bool = False
