@@ -232,7 +232,7 @@ class TurnFeed:
         for callback in callbacks:
             try:
                 callback()
-            except Exception:  # noqa: BLE001 -- one failed cleanup must not skip the rest
+            except Exception:
                 log.warning("엔진 종료 뒤 정리 실패", exc_info=True)
 
     def on_exit(self, callback: Callable[[], None]) -> None:
