@@ -21,7 +21,10 @@ import signal
 import subprocess
 import threading
 from collections.abc import Callable, Mapping
-from typing import IO
+from typing import IO, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .turn_feed import TurnFeed
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +89,62 @@ def run_streaming(
         # deadline below can reach the tool subprocesses too.
         start_new_session=True,
     )
+    return _collect(cmd, process, timeout, on_stdout_line)
+
+
+def run_streaming_fed(
+    cmd: list[str],
+    cwd: str,
+    timeout: float,
+    env: Mapping[str, str] | None,
+    feed: TurnFeed,
+    first_input: str,
+    on_stdout_line: Callable[[str], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """run_streaming() with stdin kept open for `feed`.
+
+    The engine reads `first_input` as its first stream-json message and any
+    message the feed writes after it. The feed closes stdin once nothing it
+    wrote is left untaken; the engine does not exit before that.
+    """
+    process = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=dict(env) if env is not None else None,
+        start_new_session=True,
+    )
+    stdin = process.stdin
+    assert stdin is not None
+
+    def write(line: str) -> None:
+        stdin.write(line)
+        stdin.flush()
+
+    def on_line(line: str) -> None:
+        feed.on_line(line)
+        if on_stdout_line is not None:
+            on_stdout_line(line)
+
+    try:
+        feed.attach(first_input, write, stdin.close)
+    except (BrokenPipeError, OSError) as exc:
+        log.warning("엔진 입력에 첫 질문을 쓰지 못했다 : %s", type(exc).__name__)
+    try:
+        return _collect(cmd, process, timeout, on_line)
+    finally:
+        feed.close()
+
+
+def _collect(
+    cmd: list[str],
+    process: subprocess.Popen[str],
+    timeout: float,
+    on_stdout_line: Callable[[str], None] | None,
+) -> subprocess.CompletedProcess[str]:
     out_chunks: list[str] = []
     err_chunks: list[str] = []
     readers = [
