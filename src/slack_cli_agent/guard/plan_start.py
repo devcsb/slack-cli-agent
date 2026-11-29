@@ -579,7 +579,9 @@ def continues_running_turn(prompt: str) -> bool:
     starting a request: a message written in mid-turn, or a background
     task's completion notice."""
     head = prompt.lstrip()
-    return head.startswith(MIDTURN_MESSAGE_TITLE) or head.startswith(_TASK_NOTIFICATION_OPENING)
+    return head.startswith((MIDTURN_MESSAGE_TITLE, _TASK_NOTIFICATION_OPENING))
+
+
 #: First conversation line after the header, "[HH:MM:SS name ...]".
 _CONVERSATION_LINE = re.compile(r"^\[(?:\d{4}-\d{2}-\d{2} )?\d{1,2}:\d{2}(?::\d{2})? ", re.MULTILINE)
 

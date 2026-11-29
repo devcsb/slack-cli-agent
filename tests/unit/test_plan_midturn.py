@@ -30,7 +30,8 @@ def test_계획_파일을_지우지_않고_계획을_띄우지_않는다(tmp_pat
     transcript = str(tmp_path / "s.jsonl")
     ps.plan_path(transcript).write_text('{"status": "done"}', encoding="utf-8")
     spawned: list[object] = []
-    assert ps.start({"transcript_path": transcript, "prompt": prompt}, spawn=lambda *a, **k: spawned.append(a)) == "midturn"
+    data = {"transcript_path": transcript, "prompt": prompt}
+    assert ps.start(data, spawn=lambda *a, **k: spawned.append(a)) == "midturn"
     assert spawned == []
     assert ps.plan_path(transcript).read_text(encoding="utf-8") == '{"status": "done"}'
 
@@ -44,7 +45,8 @@ def test_보통_요청은_계획을_띄운다(tmp_path: Path) -> None:
 @pytest.mark.usefixtures("계획_켬")
 def test_훅은_작업_중_말에_안내를_다시_내지_않는다(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     monkeypatch.setattr(ps, "_ledger_context", lambda data: "장부 안내")
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"transcript_path": str(tmp_path / "s.jsonl"), "prompt": MIDTURN})))
+    data = {"transcript_path": str(tmp_path / "s.jsonl"), "prompt": MIDTURN}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(data)))
     ps.main(["plan_start"])
     assert capsys.readouterr().out == ""
 
