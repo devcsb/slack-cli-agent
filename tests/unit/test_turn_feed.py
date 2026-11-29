@@ -123,3 +123,76 @@ def test_json_이_아닌_줄은_무시한다(창구) -> None:
     feed.on_line("not json")
     feed.on_line("[1, 2]")
     assert pipe.closed == 0
+
+
+def _background(count: int) -> str:
+    return json.dumps({"type": "system", "subtype": "background_tasks_changed",
+                       "tasks": [{"task_id": str(i)} for i in range(count)]})
+
+
+_NOTICE = {"kind": "task-notification"}
+
+
+class Test후속:
+    def _feed(self, followup: bool = True) -> TurnFeed:
+        feed = TurnFeed(followup=followup)
+        feed.attach("첫 질문", lambda _l: None, lambda: None)
+        return feed
+
+    def test_백그라운드가_남은_채_답이_나오면_먼저_돌려줄_수_있다(self) -> None:
+        feed = self._feed()
+        feed.on_line(_background(1))
+        feed.on_line(_result("착수했다"))
+        assert feed.early_ready.is_set()
+
+    def test_켜지_않았으면_먼저_돌려주지_않는다(self) -> None:
+        feed = self._feed(followup=False)
+        feed.on_line(_background(1))
+        feed.on_line(_result("착수했다"))
+        assert not feed.early_ready.is_set()
+
+    def test_백그라운드가_없으면_먼저_돌려주지_않는다(self) -> None:
+        feed = self._feed()
+        feed.on_line(_background(1))
+        feed.on_line(_background(0))
+        feed.on_line(_result("답"))
+        assert not feed.early_ready.is_set()
+
+    def test_주입이_남아_있으면_다시_쓴_답까지_기다린다(self) -> None:
+        feed = self._feed()
+        feed.offer("t1", "추가")
+        feed.on_line(_background(1))
+        feed.on_line(_result("앞 답"))
+        assert not feed.early_ready.is_set()
+        feed.on_line(_echo("추가"))
+        feed.on_line(_result("다시 쓴 답"))
+        assert feed.early_ready.is_set()
+
+    def test_알림_턴의_결과를_차례로_꺼낸다(self) -> None:
+        feed = self._feed()
+        feed.on_line(_result("후속", origin=_NOTICE))
+        event, state = feed.wait_followup(1.0)
+        assert state == "result" and event is not None and event["result"] == "후속"
+
+    def test_끝났고_남은_결과가_없으면_끝남을_알린다(self) -> None:
+        feed = self._feed()
+        feed.mark_exited()
+        assert feed.wait_followup(1.0) == (None, "exited")
+
+    def test_기한까지_결과가_없으면_시간초과다(self) -> None:
+        feed = self._feed()
+        assert feed.wait_followup(0.05) == (None, "timeout")
+
+    def test_알림_턴_결과는_입력을_다시_열지_않고_다시_쓴_답으로도_치지_않는다(self) -> None:
+        feed = self._feed()
+        feed.on_line(_result("답"))
+        feed.on_line(_result("후속", origin=_NOTICE))
+        assert feed.unconsumed_at_results() == (0,)
+
+    def test_끝날_때_할_일은_끝난_뒤에_돈다(self) -> None:
+        feed, ran = self._feed(), []
+        feed.on_exit(lambda: ran.append(1))
+        assert ran == []
+        feed.mark_exited()
+        feed.on_exit(lambda: ran.append(2))
+        assert ran == [1, 2]
