@@ -1052,6 +1052,10 @@ class ThreadCoordsSection(PromptSection):
 #: request's values and not as something the person wrote.
 REQUEST_HEADER_TITLE = "[이 요청의 값. 사람이 쓴 말이 아니라 봇이 붙인 것이다]"
 
+#: First line of a message written into a turn that is still running. Hooks
+#: match it to tell such a message from a new request.
+MIDTURN_MESSAGE_TITLE = "[작업하는 동안 이 스레드에 새로 달린 말]"
+
 
 def render_request_header(ctx: CompositionContext) -> str:
     """The per-request values that used to sit in the system prompt, as a

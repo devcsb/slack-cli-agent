@@ -568,6 +568,18 @@ def is_rca(prompt: str) -> bool:
 #: prompt/sections.REQUEST_HEADER_TITLE. Copied, not imported: this file also
 #: runs as a script by path.
 REQUEST_HEADER_TITLE = "[이 요청의 값. 사람이 쓴 말이 아니라 봇이 붙인 것이다]"
+#: prompt/sections.MIDTURN_MESSAGE_TITLE, copied for the same reason.
+MIDTURN_MESSAGE_TITLE = "[작업하는 동안 이 스레드에 새로 달린 말]"
+#: How the claude CLI opens the turn it starts when a background task ends.
+_TASK_NOTIFICATION_OPENING = "<task-notification>"
+
+
+def continues_running_turn(prompt: str) -> bool:
+    """Whether this prompt adds to the turn already running rather than
+    starting a request: a message written in mid-turn, or a background
+    task's completion notice."""
+    head = prompt.lstrip()
+    return head.startswith(MIDTURN_MESSAGE_TITLE) or head.startswith(_TASK_NOTIFICATION_OPENING)
 #: First conversation line after the header, "[HH:MM:SS name ...]".
 _CONVERSATION_LINE = re.compile(r"^\[(?:\d{4}-\d{2}-\d{2} )?\d{1,2}:\d{2}(?::\d{2})? ", re.MULTILINE)
 
@@ -734,6 +746,8 @@ def start(data: dict[str, Any], *, spawn: Any = subprocess.Popen, runner: Any = 
     prompt = data.get("prompt")
     if not transcript or not isinstance(prompt, str) or not prompt.strip():
         return "no_input"
+    if continues_running_turn(prompt):
+        return "midturn"
     for stale in (plan_path(transcript), injected_path(transcript), context_path(transcript)):
         stale.unlink(missing_ok=True)
     Path(transcript).parent.mkdir(parents=True, exist_ok=True)
@@ -1269,6 +1283,8 @@ def main(argv: list[str]) -> int:
         return 0
     with contextlib.suppress(Exception):  # never fail the prompt
         data = json.load(sys.stdin)
+        if continues_running_turn(str(data.get("prompt") or "")):
+            return 0
         parts = [_ledger_context(data), _waiting_context(data)]
         with contextlib.suppress(Exception):
             if start(data) == "sync":
