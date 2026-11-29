@@ -32,6 +32,7 @@ from .instruction_replay import InstructionLedger
 from .tool_selection import ToolAccess, ToolSelection
 
 if TYPE_CHECKING:
+    from .turn_feed import TurnFeed
     from ..config.profile import AgentDefinition, EngineSpec, McpServerSpec, Profile
     from ..config.settings import RuntimeSettings
 
@@ -159,6 +160,10 @@ class EngineRequest:
     #: none were chosen, so every server the allowlist opened is attached. A server
     #: outside the chosen set puts no tool definitions in the context.
     mcp_selection: frozenset[str] | None = None
+    #: Where messages that arrive while this request runs are written into it.
+    #: Set on a request's first engine call only: a retry or rerun copying it
+    #: would write into a process that already ended.
+    turn_feed: TurnFeed | None = field(default=None, compare=False, repr=False)
 
     def require_session_id(self) -> str:
         """For build_command, which only ever runs after EngineRunner filled it in.
@@ -497,6 +502,9 @@ class EngineResponse:
     #: ModelUsage). None when the engine has no such table (codex, gemini)
     #: or the run ended before one was written.
     model_usage: Mapping[str, ModelUsage] | None = None
+    #: The answer a later result in the same process rewrote, because a
+    #: message written in arrived after it. None when nothing was rewritten.
+    superseded_body: str | None = None
 
     def __post_init__(self) -> None:
         # Type annotations alone stop nobody at runtime, and this field is what
@@ -593,6 +601,9 @@ class Engine(ABC):
     #: process and leaves this False -- doing both would record every tool
     #: call twice.
     streams_progress: ClassVar[bool] = False
+    #: Whether build_command and parse handle a request carrying a turn_feed.
+    #: The runner drops the feed for an engine that does not.
+    accepts_turn_feed: ClassVar[bool] = False
 
     #: True when ccusage reports this engine's consumption. It reads Claude
     #: Code's own session records, so for any other engine its numbers belong

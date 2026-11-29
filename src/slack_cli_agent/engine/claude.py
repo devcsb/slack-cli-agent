@@ -86,6 +86,7 @@ from .capability import (
 from .claude_settings import load_merged_settings, merge_settings
 from .footprint import PayloadFootprint
 from .tool_selection import SUBAGENT_TOOLS, ToolAccess
+from .turn_feed import TASK_NOTIFICATION_ORIGIN
 from .transcript import ClaudeTranscriptReader, claude_project_slug, recover_handoff_over_silence
 
 _USAGE_LIMIT_HINTS = (
@@ -481,6 +482,40 @@ def _claude_mcp_servers(
     return servers
 
 
+#: Output and input flags for a request with a turn feed. --replay-user-messages
+#: makes the CLI echo each stdin message when the turn takes it in.
+_FED_IO_ARGS: tuple[str, ...] = (
+    "--input-format", "stream-json", "--output-format", "stream-json",
+    "--verbose", "--replay-user-messages",
+)
+
+
+def _stream_json_events(stdout: str) -> list[Mapping[str, Any]] | None:
+    """stdout's events when it is stream-json (one object per line), else None."""
+    try:
+        json.loads(stdout)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    else:
+        return None
+    events: list[Mapping[str, Any]] = []
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, Mapping):
+            events.append(event)
+    return events or None
+
+
+def _is_user_turn_result(event: Mapping[str, Any]) -> bool:
+    if event.get("type") != "result":
+        return False
+    origin = event.get("origin")
+    return not (isinstance(origin, Mapping) and origin.get("kind") == TASK_NOTIFICATION_ORIGIN)
+
+
 class ClaudeEngine(Engine):
     name = "claude"
 
@@ -489,6 +524,8 @@ class ClaudeEngine(Engine):
 
     #: --disallowedTools=* empties the tool set, so the ban needs no wording.
     enforces_tool_ban = True
+
+    accepts_turn_feed = True
 
     # --allowedTools overrides settings.json's allow rules, and the system prompt
     # is its own flag. There is no filesystem sandbox: read-only is held by the
@@ -720,7 +757,7 @@ class ClaudeEngine(Engine):
         cmd: list[str] = [
             str(self.spec.binary),
             "-p",
-            "--output-format", "json",
+            *(_FED_IO_ARGS if request.turn_feed is not None else ("--output-format", "json")),
             # Without this the operator's own ~/.claude/settings.json rides
             # along: its permissions.allow, its env block and its hooks all
             # apply to the bot's turn. The bot's own file goes in through
@@ -775,6 +812,9 @@ class ClaudeEngine(Engine):
         cmd += [flag, request.system_prompt]
         cmd += (["--resume", request.require_session_id()] if request.resume
                 else ["--session-id", request.require_session_id()])
+        if request.turn_feed is not None:
+            # The prompt goes in as the first stdin message instead.
+            return cmd
         # Keep the prompt after --. Otherwise user input starting
         # with a hyphen would be parsed as a flag.
         cmd += ["--", request.prompt]
@@ -923,6 +963,20 @@ class ClaudeEngine(Engine):
         return str(uuid.uuid4())
 
     def parse(self, stdout: str, stderr: str, returncode: int) -> EngineResponse:
+        events = _stream_json_events(stdout)
+        if events is None:
+            return self._parse_output(stdout, stderr, returncode)
+        answers = [event for event in events if _is_user_turn_result(event)]
+        # A finished background task starts a turn of its own; its result is a
+        # follow-up, never the answer to this request.
+        kept = [event for event in events if event.get("type") != "result" or _is_user_turn_result(event)]
+        response = self._parse_output(json.dumps(kept, ensure_ascii=False), stderr, returncode)
+        if response.ok and len(answers) >= 2:
+            earlier = str(answers[-2].get("result") or "").strip()
+            response = dataclasses.replace(response, superseded_body=earlier or None)
+        return response
+
+    def _parse_output(self, stdout: str, stderr: str, returncode: int) -> EngineResponse:
         if returncode != 0:
             limit = self._limit_from_text(stdout)
             if limit is not None:

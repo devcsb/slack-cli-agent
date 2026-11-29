@@ -50,7 +50,7 @@ from .capability import (
     ToolRestriction,
 )
 from .environment import EngineEnvironmentPolicy, turn_budget_env
-from .stream import run_streaming
+from .stream import run_streaming, run_streaming_fed
 from .switcher import EngineSwitcher
 
 if TYPE_CHECKING:
@@ -268,9 +268,11 @@ class EngineRunner:
                subprocess_runner: SubprocessRunner | None = None,
                environment_policy: EngineEnvironmentPolicy | None = None,
                source_env: Mapping[str, str] | None = None,
-               audit: CapabilityAuditPort | None = None) -> None:
+               audit: CapabilityAuditPort | None = None,
+               fed_runner: Callable[..., Any] | None = None) -> None:
         self._settings = settings
         self._run = subprocess_runner or self._default_runner
+        self._run_fed = fed_runner or run_streaming_fed
         # Overrides the policy for every engine this runner runs. Normally left
         # unset: each Engine supplies its own, so a fallback turn runs under the
         # secondary's home rather than the primary's.
@@ -368,6 +370,10 @@ class EngineRunner:
                     break
                 attempt_timeout = remaining
             attempt = dataclasses.replace(request, model=model, timeout_sec=attempt_timeout)
+            feed = attempt.turn_feed
+            if feed is not None and (feed.used or not engine.accepts_turn_feed):
+                attempt = dataclasses.replace(attempt, turn_feed=None)
+                feed = None
             try:
                 engine.prepare(attempt)
                 cmd = engine.build_command(attempt)
@@ -379,10 +385,18 @@ class EngineRunner:
                 extra["on_stdout_line"] = sink
             started = time.monotonic()
             try:
-                completed = self._run(
-                    cmd, cwd=str(attempt.workdir), timeout=attempt_timeout, **extra,
-                )
+                if feed is not None:
+                    completed = self._run_fed(
+                        cmd, str(attempt.workdir), attempt_timeout, extra["env"], feed, attempt.prompt,
+                        extra.get("on_stdout_line"),
+                    )
+                else:
+                    completed = self._run(
+                        cmd, cwd=str(attempt.workdir), timeout=attempt_timeout, **extra,
+                    )
             except subprocess.TimeoutExpired as expired:
+                if feed is not None:
+                    feed.discard()
                 # A timeout is not a model-outage trigger: another model can
                 # take just as long and has less time left.
                 return self._timeout_response(engine, attempt, expired, attempt_timeout)
@@ -395,6 +409,9 @@ class EngineRunner:
                 model_asked=attempt.model or "",
             )
             response = engine.recover_silenced_answer(attempt, response, extra["env"])
+            if feed is not None and not response.ok:
+                # Messages this attempt took in got no answer; they stay queued.
+                feed.discard()
             # Some engines (Codex) never report their own elapsed time.
             # Only fill in the runner's wall-clock value when the engine left it
             # unknown; an engine-reported value is more precise (it can exclude
