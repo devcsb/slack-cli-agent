@@ -45,6 +45,7 @@ from ..engine.base import (
     model_usage_audit,
 )
 from ..engine.capability import EngineCapabilities, ExecutionIsolation
+from ..engine.followup import FollowupStream
 from ..engine.runner import EngineInvoker
 from ..engine.tool_selection import ToolSelection
 from ..engine.turn_feed import TurnFeed
@@ -120,6 +121,7 @@ from ..slack.transcript import CurrentMessage
 from .channel_kind import is_direct_message_channel
 from .context import RequestContext
 from .errors import ConfigError
+from .followup_turns import FollowupPolicy, GatedInvoker, LiveSessions
 from .handoff_claim import find_handoff_claim, handoff_claim_unbacked
 from .intake_ack import IntakeAck
 from .markers import (
@@ -297,6 +299,28 @@ class _RequestScope:
 
 _REQUEST_SCOPE: ContextVar[_RequestScope | None] = ContextVar("request_scope", default=None)
 
+NOTICE_FOLLOWUP_TIMEOUT = "백그라운드 작업이 대기 시간 안에 끝나지 않아 중단했습니다. 필요하면 다시 요청해 주세요."
+
+
+@dataclass
+class _FollowupTurn:
+    """What posting a follow-up result needs from the request it belongs to."""
+
+    ctx: RequestContext
+    principal: Principal
+    request: EngineRequest
+    decision: SessionDecision
+    model: str
+    rich: bool
+    flat: bool
+    workdir: Path
+    run_id: str
+    start: float
+    stream: FollowupStream
+
+
+_FOLLOWUP_TURN: ContextVar[_FollowupTurn | None] = ContextVar("followup_turn", default=None)
+
 
 
 def _injectable(running: RequestContext, later: RequestContext) -> bool:
@@ -413,6 +437,9 @@ class RequestPipeline:
         consumption: ThreadConsumption | None = None,
         # Shared with the worker. None runs each request as its own turn.
         turn_injection: TurnInjection | None = None,
+        # Set to post results a turn's background tasks produce after its
+        # answer. None waits for the process to end before answering.
+        followup: FollowupPolicy | None = None,
         watch_queue: WatchJobPort | None = None,
         # Without this the engine gets an empty tool list, which for the Claude
         # CLI means no tools at all.
@@ -534,6 +561,10 @@ class RequestPipeline:
         self._generated_images = generated_images
         self._consumption = consumption
         self._turn_injection = turn_injection
+        self._followup = followup
+        if followup is not None:
+            self._live_sessions = LiveSessions()
+            self._invoker = GatedInvoker(self._invoker, self._live_sessions, followup.wait_sec)
         self._watch_queue = watch_queue
         self._tool_policy = tool_policy
         self._execution_policy = execution_policy or ExecutionPolicy()
@@ -549,15 +580,106 @@ class RequestPipeline:
         self._gate = ResponseGate()
 
     def handle(self, ctx: RequestContext) -> HandleOutcome:
+        _FOLLOWUP_TURN.set(None)
         try:
-            return self._handle(ctx)
+            outcome = self._handle(ctx)
         except Exception as exc:
+            self._end_followups()
             failure = str(exc) or exc.__class__.__name__
             # With the reason string alone there is no way to tell where it
             # came from.
             log.exception("요청 처리 실패 : %s %s", ctx.channel, ctx.ts)
             self._record_best_effort(ctx, failure)
             return HandleOutcome(ok=False, failure=failure)
+        turn = _FOLLOWUP_TURN.get()
+        if turn is not None:
+            if outcome.ok:
+                self._drain_followups(turn)
+            else:
+                turn.stream.close()
+        return outcome
+
+    def _end_followups(self) -> None:
+        turn = _FOLLOWUP_TURN.get()
+        if turn is not None:
+            turn.stream.close()
+
+    def _drain_followups(self, turn: _FollowupTurn) -> None:
+        """Posts each result the turn's background tasks produce, until the
+        process ends, the post limit is reached or the wait runs out."""
+        assert self._followup is not None
+        ctx, stream = turn.ctx, turn.stream
+        deadline = self._monotonic() + self._followup.wait_sec
+        posted = 0
+        try:
+            while posted < self._followup.max_posts:
+                response = stream.next(max(0.0, deadline - self._monotonic()))
+                if response is None:
+                    if stream.timed_out:
+                        stream.close()
+                        self._audit.record(
+                            IncidentKind.FOLLOWUP_TIMEOUT.value, channel=ctx.channel,
+                            thread_ts=ctx.thread_ts, posted=posted,
+                        )
+                        self._publisher.post(
+                            ctx.channel, ctx.thread_ts, NOTICE_FOLLOWUP_TIMEOUT, turn.rich, flat=turn.flat,
+                        )
+                    return
+                if self._publish_followup(turn, response, background_left=stream.background_running):
+                    posted += 1
+            if stream.running:
+                self._audit.record(
+                    IncidentKind.FOLLOWUP_CAP.value, channel=ctx.channel, thread_ts=ctx.thread_ts, posted=posted,
+                )
+        except Exception:
+            log.exception("후속 결과 게시 실패 : %s %s", ctx.channel, ctx.ts)
+        finally:
+            stream.close()
+
+    def _publish_followup(self, turn: _FollowupTurn, response: EngineResponse, *, background_left: int) -> bool:
+        ctx = turn.ctx
+        body = (response.body or "").strip()
+
+        def note(posted: bool, reason: str = "") -> bool:
+            self._audit.record(
+                IncidentKind.FOLLOWUP_RESULT.value, channel=ctx.channel, thread_ts=ctx.thread_ts,
+                ok=response.ok, posted=posted, reason=reason, chars=len(body),
+            )
+            return posted
+
+        if not response.ok or not body:
+            return note(False, response.failure_reason or "empty")
+        if is_silent(body):
+            return note(False, "silent")
+        body, watch_desc, watch_due_raw = self._apply_guards(
+            body, ctx, turn.principal, turn.request, turn.decision, None, [response],
+            followup_pending=background_left > 0,
+        )
+        body, _ = take_nowatch_tag(body)
+        body, blocked, _ = self._resolve_recipient(body, ctx)
+        if blocked:
+            # The result answers this request, so it goes to whoever asked.
+            held, _ = take_recipient_tag(body)
+            body, blocked, _ = self._resolve_recipient(f"{held.rstrip()}\n[[RECIPIENT:ASKER]]", ctx)
+        if blocked:
+            return note(False, "recipient")
+        body = self._strip_publish_markers(body, ctx)
+        if not body.strip():
+            return note(False, "empty")
+        config = self._channels.get(ctx.channel)
+        if config is None or config.model_footer:
+            body = self._publisher.apply_elapsed_model_line(body, self._footer_model(turn.model, response), turn.rich)
+        if self._origin_alive is not None and self._origin_alive.alive(ctx.channel, ctx.ts) is False:
+            return note(False, "origin_deleted")
+        receipt = self._publisher.post_receipt(ctx.channel, ctx.thread_ts, body, turn.rich, flat=turn.flat)
+        posted_body = receipt.body if receipt is not None and receipt.body else body
+        self._archive_response(ctx, body, response, self._now() - turn.start)
+        self._append_ledger(ctx, posted_body)
+        if watch_desc:
+            self._register_watch(
+                ctx, turn.principal, watch_desc, turn.workdir, turn.run_id, watch_due_at(watch_due_raw),
+            )
+        return note(True)
 
     def _report_if_slow(
         self,
@@ -960,10 +1082,19 @@ class RequestPipeline:
 
         # Only adopt the engine's session ID after success — resuming from a
         # failed run's session ID would break the next request too.
+        provisional_session = decision.session_id
         if response.session_id and self._sessions.adopt_engine_session(
             key, decision.session_id, self._engine.name, response.session_id
         ):
             decision = replace(decision, session_id=response.session_id)
+        if response.followups is not None:
+            self._live_sessions.hold(
+                [provisional_session or "", decision.session_id or "", response.session_id or ""], response.followups,
+            )
+            _FOLLOWUP_TURN.set(_FollowupTurn(
+                ctx=ctx, principal=principal, request=request, decision=decision, model=model,
+                rich=rich, flat=flat, workdir=workdir, run_id=run_id, start=start, stream=response.followups,
+            ))
 
         answered_ts = self._answered_through(ctx, taken_in if response.ok else [])
         self._sessions.touch(key, answered_ts)
@@ -1006,6 +1137,7 @@ class RequestPipeline:
             previous_body = response.superseded_body
         body, watch_desc, watch_due_raw = self._apply_guards(
             body, ctx, principal, request, decision, previous_body, turn_calls,
+            followup_pending=_FOLLOWUP_TURN.get() is not None,
         )
         closing = is_closing_reply(body)
         if closing:
@@ -1717,18 +1849,20 @@ class RequestPipeline:
         """The first engine call, open for the length of the call to the
         same person's later messages on this thread. Returns the response
         and the messages the turn took in."""
-        if self._turn_injection is None:
+        injection = self._turn_injection
+        if injection is None and self._followup is None:
             return self._invoker.invoke(request), []
-        feed = TurnFeed()
-        self._turn_injection.open(
-            ctx.channel, ctx.thread_ts, feed,
-            accept=lambda later: _injectable(ctx, later),
-            render=self._render_injected,
-        )
+        feed = TurnFeed(followup=self._followup is not None)
+        if injection is not None:
+            injection.open(
+                ctx.channel, ctx.thread_ts, feed,
+                accept=lambda later: _injectable(ctx, later),
+                render=self._render_injected,
+            )
         try:
             response = self._invoker.invoke(replace(request, turn_feed=feed))
         finally:
-            taken_in = self._turn_injection.close(ctx.channel, ctx.thread_ts)
+            taken_in = injection.close(ctx.channel, ctx.thread_ts) if injection is not None else []
         if taken_in:
             log.info("실행 중 턴이 새 말을 받아들였다 : %s %s", ctx.channel, [c.ts for c in taken_in])
         return response, taken_in
@@ -1969,6 +2103,8 @@ class RequestPipeline:
         decision: SessionDecision,
         previous_body: str | None = None,
         turn_calls: list[EngineResponse] | None = None,
+        *,
+        followup_pending: bool = False,
     ) -> tuple[str, str, str]:
         # A rewrite rerun is chained at most once — the second guard run
         # (is_rewrite_retry=True) has its own `rerun` ignored, which is what caps
@@ -1988,6 +2124,7 @@ class RequestPipeline:
                 self._recipient_resolver._is_bot,
             ),
             figurative_precomputed=read_precomputed(request.engine_env.get(FIGURATIVE_OUT_ENV)),
+            followup_pending=followup_pending,
         )
         result = self._guards.run(body, guard_ctx)
         if result.rerun is None:

@@ -11,7 +11,7 @@ waits for the process to end.
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -28,7 +28,7 @@ class FollowupPolicy:
 
 
 class _Exits(Protocol):
-    def on_exit(self, callback: object) -> None: ...
+    def on_exit(self, callback: Callable[[], None]) -> None: ...
 
 
 @dataclass

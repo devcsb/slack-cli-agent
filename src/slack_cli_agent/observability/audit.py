@@ -122,6 +122,13 @@ class IncidentKind(StrEnum):
     #: once in the same session to post. `rerun` is False on a
     #: fallback-engine turn, which cannot resume the session.
     RENDER_WITHOUT_POST = "render_without_post"
+    #: A result the engine wrote after its answer, when a background task of
+    #: the turn ended. `posted` says whether it went to the thread.
+    FOLLOWUP_RESULT = "followup_result"
+    #: The background tasks outlasted the follow-up wait and were ended.
+    FOLLOWUP_TIMEOUT = "followup_timeout"
+    #: The follow-up post limit was reached and the process was ended.
+    FOLLOWUP_CAP = "followup_cap"
     #: The answer says a task was handed to another bot, and the turn posted
     #: nothing to Slack. Log only.
     HANDOFF_CLAIM_UNBACKED = "handoff_claim_unbacked"

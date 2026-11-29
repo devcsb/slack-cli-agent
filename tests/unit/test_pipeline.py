@@ -409,6 +409,7 @@ def build_pipeline(
     request_timing: Any = None,
     post_corrector: Any = None,
     figurative_env: Any = None,
+    followup: Any = None,
 ):
     access = FakeAccessPolicy()
     transcript = FakeTranscriptBuilder()
@@ -480,6 +481,8 @@ def build_pipeline(
         extra_kwargs["spawn"] = lambda fn: fn()
     if figurative_env is not None:
         extra_kwargs["figurative_env"] = figurative_env
+    if followup is not None:
+        extra_kwargs["followup"] = followup
     extra_kwargs.setdefault(
         "watch_results",
         WatchResultReader((tmp_path or Path("/tmp")) / ".watch-out"),

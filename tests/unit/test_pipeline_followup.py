@@ -1,0 +1,155 @@
+"""백그라운드 작업이 남은 채 나온 첫 답은 바로 올리고, 작업이 끝나 엔진이 이어 쓴 결과를 같은 스레드에 따로 올린다."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from typing import Any, ClassVar
+
+from test_pipeline import build_pipeline, make_ctx, ok_response
+
+from slack_cli_agent.core.followup_turns import FollowupPolicy
+from slack_cli_agent.core.pipeline import NOTICE_FOLLOWUP_TIMEOUT
+from slack_cli_agent.engine.base import Engine, EngineRequest, EngineResponse
+from slack_cli_agent.engine.followup import FollowupStream
+from slack_cli_agent.engine.turn_feed import TurnFeed
+from slack_cli_agent.guard.base import GuardContext, GuardResult, OutputGuard, RerunRequest
+from slack_cli_agent.guard.watch import WatchPromiseGuard
+from slack_cli_agent.observability.audit import IncidentKind
+from slack_cli_agent.prompt.sections import SILENT_MARK
+
+
+def _notice(text: str) -> str:
+    return json.dumps({"type": "result", "result": text, "origin": {"kind": "task-notification"}},
+                      ensure_ascii=False)
+
+
+def _parse(output: str) -> EngineResponse:
+    return ok_response(json.loads(output)["result"])
+
+
+class _BackgroundRunner:
+    """Answers the first call with a process left running: the follow-up
+    results in `later` are already waiting, and the process ends after them
+    only when `ends` is set."""
+
+    def __init__(self, first: str, later: list[str], ends: bool = True) -> None:
+        self.first = first
+        self.later = later
+        self.ends = ends
+        self.calls: list[EngineRequest] = []
+        self.feeds: list[TurnFeed] = []
+
+    def run(self, engine: Engine, request: EngineRequest) -> EngineResponse:
+        self.calls.append(request)
+        feed = request.turn_feed
+        if feed is None:
+            return ok_response("다시 쓴 답")
+        self.feeds.append(feed)
+        feed.attach(request.prompt, lambda _l: None, lambda: None)
+        feed.hand_over(feed.mark_exited)
+        for text in self.later:
+            feed.on_line(_notice(text))
+        if self.ends:
+            feed.mark_exited()
+        return replace(ok_response(self.first), followups=FollowupStream(feed, _parse))
+
+
+def _build(runner: _BackgroundRunner, policy: FollowupPolicy | None = None, **kwargs: Any):
+    pipeline, parts = build_pipeline(
+        responses=[], followup=policy or FollowupPolicy(wait_sec=2.0, max_posts=3), **kwargs,
+    )
+    pipeline._invoker._inner._runner = runner
+    return pipeline, parts
+
+
+def _texts(parts: dict[str, Any]) -> list[str]:
+    return [post["text"] for post in parts["publisher"].posted]
+
+
+def _kinds(parts: dict[str, Any]) -> list[str]:
+    return [entry["kind"] for entry in parts["audit"].incidents]
+
+
+def test_첫_답을_올린_뒤_작업이_끝나_나온_결과를_이어서_올린다() -> None:
+    runner = _BackgroundRunner("착수했습니다", ["작업 결과입니다"])
+    pipeline, parts = _build(runner)
+    outcome = pipeline.handle(make_ctx())
+    assert outcome.ok
+    assert runner.calls[0].turn_feed is not None and runner.calls[0].turn_feed.followup
+    assert _texts(parts) == ["착수했습니다", "작업 결과입니다"]
+
+
+def test_꺼져_있으면_창구를_붙이지_않는다() -> None:
+    pipeline, parts = build_pipeline(responses=[ok_response("답")])
+    pipeline.handle(make_ctx())
+    assert parts["runner"].calls[0].turn_feed is None
+
+
+class _AlwaysRerun(OutputGuard):
+    name: ClassVar[str] = "always_rerun"
+
+    def apply(self, body: str, ctx: GuardContext) -> GuardResult:
+        if ctx.is_rewrite_retry:
+            return GuardResult(body=body, changed=False)
+        return GuardResult(body=body, changed=False, rerun=RerunRequest(
+            reason="test", rewrite_prompt="다시 써", guard_name=self.name,
+        ))
+
+
+def test_프로세스가_살아_있는_동안_같은_세션_재실행은_엔진에_가지_않는다() -> None:
+    runner = _BackgroundRunner("착수했습니다", ["작업 결과입니다"], ends=False)
+    pipeline, parts = _build(runner, FollowupPolicy(wait_sec=2.0, max_posts=1), guards=[_AlwaysRerun()])
+    pipeline.handle(make_ctx())
+    assert len(runner.calls) == 1
+    assert _texts(parts) == ["착수했습니다", "작업 결과입니다"]
+
+
+def test_결과를_보고하겠다는_첫_답은_자르지_않는다() -> None:
+    promise = "백그라운드로 확인 중입니다. 완료되면 결과와 함께 보고할게요."
+    runner = _BackgroundRunner(promise, ["작업 결과입니다"])
+    pipeline, parts = _build(runner, guards=[WatchPromiseGuard()])
+    pipeline.handle(make_ctx())
+    assert _texts(parts)[0] == promise
+    assert IncidentKind.PROMISE_WITHOUT_WATCH.value not in _kinds(parts)
+
+
+def test_기한까지_결과가_없으면_프로세스를_끝내고_안내를_올린다() -> None:
+    runner = _BackgroundRunner("착수했습니다", [], ends=False)
+    pipeline, parts = _build(runner, FollowupPolicy(wait_sec=0.1, max_posts=3))
+    pipeline.handle(make_ctx())
+    assert runner.feeds[0].exited
+    assert _texts(parts) == ["착수했습니다", NOTICE_FOLLOWUP_TIMEOUT]
+    assert IncidentKind.FOLLOWUP_TIMEOUT.value in _kinds(parts)
+
+
+def test_게시_상한에_닿으면_프로세스를_끝낸다() -> None:
+    runner = _BackgroundRunner("착수했습니다", ["첫 결과", "둘째 결과"], ends=False)
+    pipeline, parts = _build(runner, FollowupPolicy(wait_sec=2.0, max_posts=1))
+    pipeline.handle(make_ctx())
+    assert _texts(parts) == ["착수했습니다", "첫 결과"]
+    assert runner.feeds[0].exited
+
+
+def test_침묵인_결과는_올리지_않는다() -> None:
+    runner = _BackgroundRunner("착수했습니다", [SILENT_MARK])
+    pipeline, parts = _build(runner)
+    pipeline.handle(make_ctx())
+    assert _texts(parts) == ["착수했습니다"]
+    notes = [e for e in parts["audit"].incidents if e["kind"] == IncidentKind.FOLLOWUP_RESULT.value]
+    assert [(e["posted"], e["reason"]) for e in notes] == [(False, "silent")]
+
+
+class _BrokenPublisher:
+    def __getattr__(self, name: str) -> Any:
+        def fail(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("게시 실패")
+        return fail
+
+
+def test_처리_중_예외가_나면_남은_프로세스를_끝낸다() -> None:
+    runner = _BackgroundRunner("착수했습니다", [], ends=False)
+    pipeline, _ = _build(runner, publisher=_BrokenPublisher())
+    outcome = pipeline.handle(make_ctx())
+    assert not outcome.ok
+    assert runner.feeds[0].exited
