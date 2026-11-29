@@ -264,6 +264,34 @@ class SqliteJobQueue(SqliteRepository):
         )
         return row is not None
 
+    def queued_on_thread(self, channel: str, thread_ts: str) -> list[Job]:
+        rows = self._fetch_all(
+            """
+            SELECT id, payload, attempts, created_at FROM jobs
+             WHERE status = ? AND channel = ? AND thread_ts = ?
+             ORDER BY created_at, id
+            """,
+            (JobStatus.QUEUED.value, channel, thread_ts),
+        )
+        return [self._to_job(row) for row in rows]
+
+    def absorb(self, job_ids: Collection[int], note: str) -> list[RequestContext]:
+        absorbed: list[RequestContext] = []
+        with self._transaction() as conn:
+            for job_id in job_ids:
+                row = conn.execute(
+                    "SELECT payload FROM jobs WHERE id = ? AND status = ?",
+                    (job_id, JobStatus.QUEUED.value),
+                ).fetchone()
+                if row is None:
+                    continue
+                conn.execute(
+                    "UPDATE jobs SET status = ?, finished_at = ?, failure = ? WHERE id = ?",
+                    (JobStatus.COMPLETED.value, self._now(), note, job_id),
+                )
+                absorbed.append(RequestContext.from_json(row["payload"]))
+        return absorbed
+
     def pending(self, limit: int = 50) -> list[Job]:
         rows = self._fetch_all(
             """

@@ -58,6 +58,22 @@ class StaleJobReclaimer(Protocol):
 
 
 @runtime_checkable
+class ThreadBacklog(Protocol):
+    """Requests that arrive on a thread while its job runs, for handing them
+    to that running turn instead of answering each one afterwards.
+
+    Separate from JobQueue so queues without it keep satisfying JobQueue.
+    """
+
+    def queued_on_thread(self, channel: str, thread_ts: str) -> list[Job]:
+        """Queued jobs on this thread, oldest first."""
+
+    def absorb(self, job_ids: Collection[int], note: str) -> list[RequestContext]:
+        """Closes the given jobs as completed if they are still queued, and
+        returns the contexts of those it closed."""
+
+
+@runtime_checkable
 class JobQueue(Protocol):
     def enqueue(self, ctx: RequestContext, max_attempts: int = 0) -> bool:
         """True if newly inserted, False if this channel/message already has a job.
