@@ -27,8 +27,8 @@ from ..reliability.ports import CatchupPort
 from ..reliability.restart import APPLY_HOLD_MAX_SEC, APPLY_REQUESTER_GRACE_SEC, ApplyRequest
 from ..reliability.watchjobs import ActiveWatchPort
 from ..slack.reactions import ReactionMarker
-from .slots import ConcurrencySlots, SlotToken, ThreadSlots
 from .followup_turns import AnsweredRequests
+from .slots import ConcurrencySlots, SlotToken, ThreadSlots
 from .turn_injection import TurnInjection
 
 _Mark = Callable[[str, str], None]
