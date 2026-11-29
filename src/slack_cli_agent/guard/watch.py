@@ -259,6 +259,9 @@ class WatchPromiseGuard(OutputGuard):
         if not cut:
             return GuardResult(body=body, changed=False)
 
+        if ctx.followup_pending:
+            return GuardResult(body=body, changed=False, detail={"promise_followup_pending": True})
+
         if ctx.is_rewrite_retry:
             return GuardResult(
                 body=cut_untagged_promise(body),

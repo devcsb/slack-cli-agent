@@ -63,6 +63,9 @@ class GuardContext:
     # (guard/figurative.Precompute), read by FigurativeGuard. None runs the
     # corrector in the guard.
     figurative_precomputed: Mapping[str, Any] | None = None
+    # Background tasks of this turn are still running and their results are
+    # posted to the thread when they end, so a promise to report them is kept.
+    followup_pending: bool = False
 
 
 class OutputGuard(ABC):

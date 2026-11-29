@@ -156,3 +156,11 @@ def test_감시와_NOWATCH가_함께_끝나면_감시를_등록하지_않는다(
     assert "watch_desc" not in result.detail
     assert result.detail["watch_conflict"] == "dag x run y 상태"
     assert result.body == "확인했습니다.\n[[NOWATCH]]\n[[RECIPIENT:ASKER]]"
+
+
+def test_백그라운드_결과가_이어서_올라올_답의_약속은_그대로_둔다() -> None:
+    body = "백그라운드로 확인 중입니다. 완료되면 결과와 함께 보고할게요."
+    result = WatchPromiseGuard().apply(body, GuardContext(followup_pending=True))
+    assert result.rerun is None
+    assert result.body == body
+    assert result.detail == {"promise_followup_pending": True}
