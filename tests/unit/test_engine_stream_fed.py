@@ -71,3 +71,53 @@ def test_기한을_넘기면_예외를_낸다(tmp_path) -> None:
     with pytest.raises(subprocess.TimeoutExpired):
         _run(tmp_path, feed, "99", "0", timeout=1.5)
     assert feed.offer("t1", "늦은 말") is False
+
+
+# Answers at once with one background task left, then posts the task's
+# notification-turn result `LATER` seconds after stdin closes.
+_BACKGROUND_FAKE = r"""
+import json, sys, time
+later = float(sys.argv[1])
+line = sys.stdin.readline()
+event = json.loads(line); event["isReplay"] = True
+print(json.dumps(event), flush=True)
+print(json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "a"}]}), flush=True)
+print(json.dumps({"type": "result", "result": "착수"}, ensure_ascii=False), flush=True)
+for _ in sys.stdin:
+    pass
+time.sleep(later)
+print(json.dumps({"type": "system", "subtype": "background_tasks_changed", "tasks": []}), flush=True)
+print(json.dumps({"type": "result", "result": "후속", "origin": {"kind": "task-notification"}}, ensure_ascii=False), flush=True)
+"""
+
+
+def _run_background(tmp_path, feed: TurnFeed, later: str, timeout: float = 20):
+    return run_streaming_fed(
+        [sys.executable, "-c", _BACKGROUND_FAKE, later], str(tmp_path), timeout, None, feed, "첫 질문",
+    )
+
+
+def test_백그라운드가_남으면_첫_답에서_돌려주고_알림_결과는_나중에_꺼낸다(tmp_path) -> None:
+    feed = TurnFeed(followup=True)
+    started = time.monotonic()
+    done = _run_background(tmp_path, feed, "1.5")
+    assert time.monotonic() - started < 1.5
+    assert "착수" in done.stdout and "후속" not in done.stdout
+    assert feed.handed_over
+    event, state = feed.wait_followup(10)
+    assert state == "result" and event is not None and event["result"] == "후속"
+    assert feed.wait_followup(10) == (None, "exited")
+
+
+def test_꺼져_있으면_프로세스가_끝날_때까지_기다린다(tmp_path) -> None:
+    feed = TurnFeed()
+    done = _run_background(tmp_path, feed, "0.3")
+    assert "후속" in done.stdout
+    assert not feed.handed_over
+
+
+def test_넘겨받은_프로세스를_죽이면_끝남으로_본다(tmp_path) -> None:
+    feed = TurnFeed(followup=True)
+    _run_background(tmp_path, feed, "30")
+    feed.kill()
+    assert feed.wait_followup(10) == (None, "exited")

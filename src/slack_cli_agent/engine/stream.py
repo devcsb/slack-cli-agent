@@ -63,6 +63,22 @@ def _drain(stream: IO[str], chunks: list[str], on_line: Callable[[str], None] | 
                 continue
 
 
+#: How often the wait checks for an early answer.
+_EARLY_POLL_SEC = 0.1
+
+
+def _wait(process: subprocess.Popen[str], early: threading.Event | None) -> int | None:
+    """The exit code, or None once `early` is set first."""
+    if early is None:
+        return process.wait()
+    while True:
+        try:
+            return process.wait(timeout=_EARLY_POLL_SEC)
+        except subprocess.TimeoutExpired:
+            if early.is_set():
+                return None
+
+
 def run_streaming(
     cmd: list[str],
     cwd: str,
@@ -133,10 +149,24 @@ def run_streaming_fed(
         feed.attach(first_input, write, stdin.close)
     except (BrokenPipeError, OSError) as exc:
         log.warning("엔진 입력에 첫 질문을 쓰지 못했다 : %s", type(exc).__name__)
+    early = feed.early_ready if feed.followup else None
+    handed_over = False
     try:
-        return _collect(cmd, process, timeout, on_line)
+        completed = _collect(cmd, process, timeout, on_line, early=early)
+        handed_over = process.poll() is None
+        return completed
     finally:
         feed.close()
+        if handed_over:
+            feed.hand_over(lambda: _kill_group(process))
+            threading.Thread(target=_mark_exit, args=(process, feed), daemon=True).start()
+        else:
+            feed.mark_exited()
+
+
+def _mark_exit(process: subprocess.Popen[str], feed: TurnFeed) -> None:
+    process.wait()
+    feed.mark_exited()
 
 
 def _collect(
@@ -144,7 +174,11 @@ def _collect(
     process: subprocess.Popen[str],
     timeout: float,
     on_stdout_line: Callable[[str], None] | None,
+    early: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Waits for the process, or only until `early` is set. In the latter
+    case the process keeps running and its readers keep draining; the
+    result holds the output so far."""
     out_chunks: list[str] = []
     err_chunks: list[str] = []
     readers = [
@@ -165,9 +199,11 @@ def _collect(
     deadline.daemon = True
     deadline.start()
     try:
-        returncode = process.wait()
+        returncode = _wait(process, early)
     finally:
         deadline.cancel()
+    if returncode is None:
+        return subprocess.CompletedProcess(cmd, 0, "".join(out_chunks), "".join(err_chunks))
     if expired.is_set():
         # Reported the same way subprocess.run() would, so the runner's
         # existing timeout branch handles it.
