@@ -53,6 +53,9 @@ HOOK_SCRIPT = Path(__file__).resolve()
 #: boundaries / block counting on every single block.
 STOP_HOOK_FEEDBACK_PREFIX = "Stop hook feedback"
 
+#: Body of the user row the CLI writes when a background task ends.
+TASK_NOTIFICATION_PREFIX = "<task-notification>"
+
 _TAG_LINE = re.compile(r"^\s*\[\[[^\]]*\]\]\s*$")
 #: Quoted spans are usually a reply *naming* a forbidden phrase ("the banned
 #: line was X"), not using it — judgments strip these out first.
@@ -136,7 +139,8 @@ def rows_since_last_human_input(rows: Sequence[Mapping[str, object]]) -> list[Ma
 
     A Stop hook's own previous block feedback is also recorded as a `user`
     row (see `STOP_HOOK_FEEDBACK_PREFIX`) and is skipped so it doesn't look
-    like a new turn boundary.
+    like a new turn boundary. So is the row the CLI writes when a background
+    task ends: the turn it opens answers the same request.
     """
     start = 0
     for i, entry in enumerate(rows):
@@ -151,7 +155,7 @@ def rows_since_last_human_input(rows: Sequence[Mapping[str, object]]) -> list[Ma
         )
         if not is_text_user_row:
             continue
-        if _message_text(entry).lstrip().startswith(STOP_HOOK_FEEDBACK_PREFIX):
+        if _message_text(entry).lstrip().startswith((STOP_HOOK_FEEDBACK_PREFIX, TASK_NOTIFICATION_PREFIX)):
             continue
         start = i
     return list(rows[start:])
