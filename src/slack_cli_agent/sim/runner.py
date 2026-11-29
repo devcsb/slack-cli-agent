@@ -103,6 +103,8 @@ class SimRequest:
     #: thread. Turns inject_running_turn on for this run.
     inject_after: float | None = None
     inject_text: str = ""
+    #: Turns followup_background_results on for this run.
+    followup: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,10 +185,13 @@ class SimRunner:
     def run(self, request: SimRequest) -> SimResult:
         refresh_sim_state(self._source.state_dir, self._sim_dir)
         profile = sim_profile(self._source, self._sim_dir)
+        override = dict(profile.settings_override)
         if request.inject_after is not None:
-            profile = dataclasses.replace(
-                profile, settings_override={**profile.settings_override, "inject_running_turn": True},
-            )
+            override["inject_running_turn"] = True
+        if request.followup:
+            override["followup_background_results"] = True
+        if override != profile.settings_override:
+            profile = dataclasses.replace(profile, settings_override=override)
         owner = self._source.owner_user_id or "U0SIMOWNER"
         workspace = SimWorkspace(
             self._sim_dir / WORKSPACE_FILE,

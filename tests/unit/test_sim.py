@@ -3,7 +3,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,7 @@ from test_application import write_profile
 from slack_cli_agent.cli import SlackCliAgent
 from slack_cli_agent.core.application import Application
 from slack_cli_agent.engine.base import EngineResponse
+from slack_cli_agent.engine.followup import FollowupStream
 from slack_cli_agent.sim.runner import (
     SIM_BOT_ID,
     SimRequest,
@@ -249,6 +252,40 @@ def test_실행_중_주입은_같은_턴에_들어가고_따로_답하지_않는
     assert not [q for q in invoker.requests if "추가 지시" in q.prompt], out.getvalue()
     assert "추가 지시" in invoker.lines[-1]
     assert [r["text"] for r in result.replies if "합친 답" in r["text"]], out.getvalue()
+
+
+class BackgroundInvoker(AnsweringInvoker):
+    """Answers with a background task left running and writes that task's
+    notification-turn result a moment later, the way the claude CLI does."""
+
+    def invoke(self, request: Any, origin: Any = None) -> EngineResponse:
+        response = super().invoke(request, origin)
+        feed = request.turn_feed
+        if feed is None:
+            return response
+
+        def finish() -> None:
+            time.sleep(0.3)
+            feed.on_line(json.dumps({"type": "result", "result": "작업 결과",
+                                     "origin": {"kind": "task-notification"}}, ensure_ascii=False))
+            feed.mark_exited()
+
+        feed.attach(request.prompt, lambda _l: None, lambda: None)
+        feed.hand_over(feed.mark_exited)
+        threading.Thread(target=finish, daemon=True).start()
+        parse = lambda output: replace(response, body=json.loads(output)["result"])  # noqa: E731
+        return replace(response, followups=FollowupStream(feed, parse))
+
+
+def test_후속_결과를_켜면_첫_답_뒤에_작업_결과를_따로_올린다(tmp_path: Path) -> None:
+    invoker = BackgroundInvoker("착수했습니다")
+    out = io.StringIO()
+    runner = TestSimRunner()._runner(tmp_path, invoker, out)
+    result = runner.run(SimRequest(text="첫 질문", followup=True))
+    assert invoker.requests[0].turn_feed is not None and invoker.requests[0].turn_feed.followup
+    texts = [r["text"] for r in result.replies]
+    assert any("착수했습니다" in t for t in texts), out.getvalue()
+    assert any("작업 결과" in t for t in texts), out.getvalue()
 
 
 def test_sim_명령이_등록되어_있다() -> None:

@@ -1066,6 +1066,8 @@ class SimCommand(ProfileAwareCommand):
         parser.add_argument("--timeout", type=float, default=1800.0, help="처리를 기다리는 최대 초")
         parser.add_argument("--inject-after", nargs=2, metavar=("SEC", "TEXT"), default=None,
                             help="첫 질문 SEC 초 뒤 같은 스레드에 TEXT 를 보낸다. 실행 중 턴 주입을 켠다")
+        parser.add_argument("--followup", action="store_true",
+                            help="백그라운드 작업이 남은 첫 답을 바로 올리고 작업 결과를 이어서 올린다")
 
     def execute_with_profile(self, profile: Profile, args: argparse.Namespace, stdout: TextIO) -> int:
         from .sim.runner import SimRequest, SimRunner, write_result
@@ -1089,6 +1091,7 @@ class SimCommand(ProfileAwareCommand):
                 continue_last=args.continue_last, user=args.user, mention=args.mention,
                 inject_after=float(args.inject_after[0]) if args.inject_after else None,
                 inject_text=args.inject_after[1] if args.inject_after else "",
+                followup=args.followup,
             ))
         except ValueError as exc:
             print(f"오류 : {exc}", file=stdout)

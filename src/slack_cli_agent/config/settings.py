@@ -290,6 +290,14 @@ class RuntimeSettings:
     inject_running_turn: bool = False
     # How often the worker looks for such requests while a turn runs.
     inject_poll_sec: float = 1.0
+    # True: a claude turn that answers while its run_in_background tasks still
+    # run posts that answer at once, then posts what the CLI writes as each
+    # task ends.
+    followup_background_results: bool = False
+    # How long the pipeline waits for those results before ending the process.
+    followup_wait_sec: float = 1800.0
+    # Follow-up posts per request; the process is ended at the limit.
+    followup_max_posts: int = 3
     # True 면 Stop 훅이 계획의 확인 기준(checks)과 이번 턴 결과를 대조한다. plan_intake 가 켜져
     # 있어야 효과가 있다. 엔진에는 SCA_PLAN_INTAKE_CHECK 로 넘어간다.
     plan_intake_check: bool = False
