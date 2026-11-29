@@ -51,7 +51,7 @@ from .capability import (
     InstructionBoundary,
     ToolRestriction,
 )
-from .environment import EngineEnvironmentPolicy, turn_budget_env
+from .environment import CLAUDE_SYNC_TASKS_ENV, EngineEnvironmentPolicy, turn_budget_env
 from .followup import FollowupStream
 from .stream import run_streaming, run_streaming_fed
 from .switcher import EngineSwitcher
@@ -405,6 +405,10 @@ class EngineRunner:
             except ConfigError as e:
                 return self._config_error_response(engine, attempt, e)
             extra: dict[str, Any] = {"env": policy.build(source)}
+            if feed is not None and feed.followup:
+                # Follow-up results come from background tasks, which this var disables.
+                for key in CLAUDE_SYNC_TASKS_ENV:
+                    extra["env"].pop(key, None)
             sink = self._progress_sink(engine, attempt)
             if sink is not None:
                 extra["on_stdout_line"] = sink

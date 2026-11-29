@@ -14,7 +14,7 @@ from slack_cli_agent.config.settings import RuntimeSettings
 from slack_cli_agent.engine.base import EngineRequest
 from slack_cli_agent.engine.claude import ClaudeEngine
 from slack_cli_agent.engine.codex import CodexEngine
-from slack_cli_agent.engine.environment import EngineEnvironmentPolicy
+from slack_cli_agent.engine.environment import CLAUDE_SYNC_TASKS_ENV, EngineEnvironmentPolicy
 from slack_cli_agent.engine.runner import EngineRunner
 from slack_cli_agent.engine.tool_selection import ToolSelection
 from slack_cli_agent.engine.turn_feed import TurnFeed
@@ -206,3 +206,34 @@ class Test후속_실행:
         response = runner.run(_claude(tmp_path), _request(turn_feed=feed))
         assert not response.ok and response.followups is None
         assert feed.exited
+
+
+class _SyncTasks(_Pass):
+    def _base_env(self, source_env: Mapping[str, str]) -> dict[str, str]:
+        return {**source_env, **CLAUDE_SYNC_TASKS_ENV}
+
+
+class Test백그라운드_허용:
+    """With follow-up results on, the CLI must be allowed to run background
+    tasks; otherwise there is nothing to follow up on."""
+
+    def _env_seen(self, tmp_path: Path, feed: TurnFeed) -> dict[str, str]:
+        seen: list[dict[str, str]] = []
+
+        def run_fed(cmd, cwd, timeout, env, feed, first_input, on_stdout_line=None):
+            feed.attach(first_input, lambda _l: None, lambda: None)
+            seen.append(dict(env))
+            feed.mark_exited()
+            return type("C", (), {"stdout": _lines(_result("답")), "stderr": "", "returncode": 0})()
+
+        runner = EngineRunner(SETTINGS, fed_runner=run_fed, environment_policy=_SyncTasks())
+        runner.run(_claude(tmp_path), _request(turn_feed=feed))
+        return seen[0]
+
+    def test_후속_결과를_켜면_백그라운드_금지를_뺀다(self, tmp_path: Path) -> None:
+        env = self._env_seen(tmp_path, TurnFeed(followup=True))
+        assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" not in env
+
+    def test_주입만_켜면_백그라운드_금지를_유지한다(self, tmp_path: Path) -> None:
+        env = self._env_seen(tmp_path, TurnFeed())
+        assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
