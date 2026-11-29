@@ -99,6 +99,10 @@ class SimRequest:
     continue_last: bool = False
     user: str = ""
     mention: bool = True
+    #: Seconds after the first message to post `inject_text` on the same
+    #: thread. Turns inject_running_turn on for this run.
+    inject_after: float | None = None
+    inject_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,6 +183,10 @@ class SimRunner:
     def run(self, request: SimRequest) -> SimResult:
         refresh_sim_state(self._source.state_dir, self._sim_dir)
         profile = sim_profile(self._source, self._sim_dir)
+        if request.inject_after is not None:
+            profile = dataclasses.replace(
+                profile, settings_override={**profile.settings_override, "inject_running_turn": True},
+            )
         owner = self._source.owner_user_id or "U0SIMOWNER"
         workspace = SimWorkspace(
             self._sim_dir / WORKSPACE_FILE,
@@ -198,6 +206,11 @@ class SimRunner:
             worker.reclaim()
             message = self._deliver(app, workspace, channel, request, thread_ts or "", owner)
             thread = thread_ts or message["ts"]
+            if request.inject_after is not None:
+                later = dataclasses.replace(request, text=request.inject_text, inject_after=None)
+                threading.Timer(
+                    request.inject_after, self._deliver, args=(app, workspace, channel, later, thread, owner),
+                ).start()
             timed_out = self._drain(worker, baseline)
             worker.shutdown()
         finally:

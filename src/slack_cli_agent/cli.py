@@ -1064,6 +1064,8 @@ class SimCommand(ProfileAwareCommand):
         parser.add_argument("--quiet", action="store_true", help="진행 기록 없이 최종 답만 출력한다")
         parser.add_argument("--verbose", action="store_true", help="로그를 파일 대신 stderr 로 낸다")
         parser.add_argument("--timeout", type=float, default=1800.0, help="처리를 기다리는 최대 초")
+        parser.add_argument("--inject-after", nargs=2, metavar=("SEC", "TEXT"), default=None,
+                            help="첫 질문 SEC 초 뒤 같은 스레드에 TEXT 를 보낸다. 실행 중 턴 주입을 켠다")
 
     def execute_with_profile(self, profile: Profile, args: argparse.Namespace, stdout: TextIO) -> int:
         from .sim.runner import SimRequest, SimRunner, write_result
@@ -1085,6 +1087,8 @@ class SimCommand(ProfileAwareCommand):
             result = runner.run(SimRequest(
                 text=text.strip(), channel=args.channel, thread_ts=args.thread,
                 continue_last=args.continue_last, user=args.user, mention=args.mention,
+                inject_after=float(args.inject_after[0]) if args.inject_after else None,
+                inject_text=args.inject_after[1] if args.inject_after else "",
             ))
         except ValueError as exc:
             print(f"오류 : {exc}", file=stdout)

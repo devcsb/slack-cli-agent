@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -215,6 +216,39 @@ class TestSimRunner:
         runner.run(SimRequest(text="질문"))
         assert not (tmp_path / "state" / "state.db").exists()
         assert (runner.sim_dir / "state.db").exists()
+
+
+class InjectedInvoker(AnsweringInvoker):
+    """Holds its turn open until the worker writes the later message in, then
+    echoes it as taken in, the way the claude CLI does."""
+
+    def __init__(self, body: str) -> None:
+        super().__init__(body)
+        self.lines: list[str] = []
+
+    def invoke(self, request: Any, origin: Any = None) -> EngineResponse:
+        feed = request.turn_feed
+        if feed is not None:
+            feed.attach(request.prompt, self.lines.append, lambda: None)
+            deadline = time.monotonic() + 10
+            while len(self.lines) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if len(self.lines) > 1:
+                text = json.loads(self.lines[-1])["message"]["content"][0]["text"]
+                feed.on_line(json.dumps({"type": "user", "isReplay": True,
+                                         "message": {"content": [{"type": "text", "text": text}]}}))
+        return super().invoke(request, origin)
+
+
+def test_실행_중_주입은_같은_턴에_들어가고_따로_답하지_않는다(tmp_path: Path) -> None:
+    invoker = InjectedInvoker("합친 답")
+    out = io.StringIO()
+    runner = TestSimRunner()._runner(tmp_path, invoker, out)
+    result = runner.run(SimRequest(text="첫 질문", inject_after=0.3, inject_text="추가 지시"))
+    assert invoker.requests[0].turn_feed is not None
+    assert not [q for q in invoker.requests if "추가 지시" in q.prompt], out.getvalue()
+    assert "추가 지시" in invoker.lines[-1]
+    assert [r["text"] for r in result.replies if "합친 답" in r["text"]], out.getvalue()
 
 
 def test_sim_명령이_등록되어_있다() -> None:
