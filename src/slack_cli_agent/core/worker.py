@@ -13,7 +13,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 
 from ..admin.admission import AdminAdmission, ClaimUnavailable
 from ..config.settings import RuntimeSettings
@@ -27,7 +27,6 @@ from ..reliability.ports import CatchupPort
 from ..reliability.restart import APPLY_HOLD_MAX_SEC, APPLY_REQUESTER_GRACE_SEC, ApplyRequest
 from ..reliability.watchjobs import ActiveWatchPort
 from ..slack.reactions import ReactionMarker
-from .followup_turns import AnsweredRequests
 from .slots import ConcurrencySlots, SlotToken, ThreadSlots
 from .turn_injection import TurnInjection
 
@@ -66,13 +65,13 @@ class Worker:
         # Shared with the pipeline. None leaves requests on a busy thread
         # waiting for their own turn.
         turn_injection: TurnInjection | None = None,
-        # Shared with the pipeline: requests already answered while it waits
-        # on follow-up results.
-        answered: AnsweredRequests | None = None,
+        # The pipeline's threads and channels whose session still posts
+        # follow-up results; their requests stay queued until it ends.
+        busy_scopes: Callable[[], tuple[Collection[str], Collection[str]]] | None = None,
     ) -> None:
         self._queue = queue
         self._turn_injection = turn_injection
-        self._answered = answered
+        self._busy_scopes = busy_scopes
         self._slots = slots
         self._handler = handler
         self._heartbeat = heartbeat
@@ -210,12 +209,20 @@ class Worker:
         return self._active
 
     def run_once(self) -> bool:
-        job, buried = self._queue.claim_next_representative(self._worker_id)
+        job, buried = self._claim()
         if job is None:
             return False
         self._bury_behind(job, buried)
         self._process(job)
         return True
+
+    def _claim(self) -> tuple[Job | None, list[RequestContext]]:
+        if self._busy_scopes is None:
+            return self._queue.claim_next_representative(self._worker_id)
+        threads, channels = self._busy_scopes()
+        return self._queue.claim_next_representative(
+            self._worker_id, skip_threads=threads, skip_channels=channels,
+        )
 
     def _bury_behind(self, job: Job, buried: list[RequestContext]) -> None:
         """Tracks the requests collapsed behind this representative so they get
@@ -346,7 +353,7 @@ class Worker:
                 free.release(token)
                 self._sleep(self._settings.queue_idle_sleep_sec)
                 continue
-            job, buried = self._queue.claim_next_representative(self._worker_id)
+            job, buried = self._claim()
             if job is None:
                 free.release(token)
                 self._sleep(self._settings.queue_idle_sleep_sec)
@@ -584,10 +591,6 @@ class Worker:
                     job.context.key,
                     self._requester_grace_sec,
                 )
-                self._finish_on_shutdown(job)
-                continue
-            if self._answered is not None and self._answered.answered(job.context.channel, job.context.ts):
-                log.warning("답을 올린 뒤 후속 결과를 기다리던 요청을 종료 처리한다 : %s", job.context.key)
                 self._finish_on_shutdown(job)
                 continue
             if not self._queue.requeue(job.id, lease=job.lease):

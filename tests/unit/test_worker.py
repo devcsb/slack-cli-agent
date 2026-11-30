@@ -640,36 +640,22 @@ class TestShutdown:
         thread.join(timeout=2)
 
 
-    def test_답을_이미_올리고_후속을_기다리던_작업은_되돌리지_않고_끝낸다(self, database) -> None:
-        from slack_cli_agent.core.followup_turns import AnsweredRequests
+class Test후속_게시_중인_스레드:
+    def test_후속을_올리는_스레드의_요청은_대기로_두고_다른_스레드를_집는다(self, database) -> None:
+        handler = FakeHandler(outcome=HandleOutcome(ok=True))
+        worker, queue, _ = make_worker(database=database, handler=handler)
+        busy: list[tuple[frozenset[str], frozenset[str]]] = [(frozenset({"T1"}), frozenset())]
+        worker._busy_scopes = lambda: busy[0]
+        queue.enqueue(ctx("1.1", "T1"))
+        queue.enqueue(ctx("2.1", "T2"))
 
-        release = threading.Event()
-        entered = threading.Event()
-        answered = AnsweredRequests()
+        assert worker.run_once()
+        assert not worker.run_once()
+        assert queue.counts() == {"QUEUED": 1, "COMPLETED": 1}
 
-        @dataclass
-        class WaitingHandler:
-            def handle(self, ctx: RequestContext) -> HandleOutcome:
-                answered.mark(ctx.channel, ctx.ts)
-                entered.set()
-                release.wait(timeout=5)
-                return HandleOutcome(ok=True)
-
-        worker, queue, client = make_worker(database=database, handler=WaitingHandler())
-        worker._answered = answered
-        queue.enqueue(ctx("1.1"))
-
-        thread = threading.Thread(target=worker.run_once)
-        thread.start()
-        assert entered.wait(timeout=2)
-
-        worker.shutdown()
-
-        assert queue.counts() == {"COMPLETED": 1}
-        assert ("add", "C1", "1.1", "white_check_mark") in client.calls
-
-        release.set()
-        thread.join(timeout=2)
+        busy[0] = (frozenset(), frozenset())
+        assert worker.run_once()
+        assert queue.counts() == {"COMPLETED": 2}
 
 
 class Test대표건이_걸러져도_묻힌_건은_따라간다:

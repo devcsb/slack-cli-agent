@@ -121,7 +121,7 @@ from ..slack.transcript import CurrentMessage
 from .channel_kind import is_direct_message_channel
 from .context import RequestContext
 from .errors import ConfigError
-from .followup_turns import AnsweredRequests, FollowupPolicy, GatedInvoker, LiveSessions
+from .followup_turns import CURRENT_REQUEST, DrainScope, FollowupDrains, FollowupPolicy, GatedInvoker, LiveSessions
 from .handoff_claim import find_handoff_claim, handoff_claim_unbacked
 from .intake_ack import IntakeAck
 from .markers import (
@@ -317,6 +317,7 @@ class _FollowupTurn:
     run_id: str
     start: float
     stream: FollowupStream
+    scope: DrainScope
 
 
 _FOLLOWUP_TURN: ContextVar[_FollowupTurn | None] = ContextVar("followup_turn", default=None)
@@ -440,8 +441,6 @@ class RequestPipeline:
         # Set to post results a turn's background tasks produce after its
         # answer. None waits for the process to end before answering.
         followup: FollowupPolicy | None = None,
-        # Shared with the worker. Marked while follow-ups are awaited.
-        answered: AnsweredRequests | None = None,
         watch_queue: WatchJobPort | None = None,
         # Without this the engine gets an empty tool list, which for the Claude
         # CLI means no tools at all.
@@ -564,10 +563,10 @@ class RequestPipeline:
         self._consumption = consumption
         self._turn_injection = turn_injection
         self._followup = followup
-        self._answered = answered
         if followup is not None:
             self._live_sessions = LiveSessions()
             self._invoker = GatedInvoker(self._invoker, self._live_sessions, followup.wait_sec)
+            self._drains = FollowupDrains(followup.max_live)
         self._watch_queue = watch_queue
         self._tool_policy = tool_policy
         self._execution_policy = execution_policy or ExecutionPolicy()
@@ -584,6 +583,7 @@ class RequestPipeline:
 
     def handle(self, ctx: RequestContext) -> HandleOutcome:
         _FOLLOWUP_TURN.set(None)
+        owner = CURRENT_REQUEST.set((ctx.channel, ctx.ts))
         try:
             outcome = self._handle(ctx)
         except Exception as exc:
@@ -594,19 +594,36 @@ class RequestPipeline:
             log.exception("요청 처리 실패 : %s %s", ctx.channel, ctx.ts)
             self._record_best_effort(ctx, failure)
             return HandleOutcome(ok=False, failure=failure)
+        finally:
+            CURRENT_REQUEST.reset(owner)
         turn = _FOLLOWUP_TURN.get()
         if turn is not None:
-            if outcome.ok:
-                if self._answered is not None:
-                    self._answered.mark(ctx.channel, ctx.ts)
-                try:
-                    self._drain_followups(turn)
-                finally:
-                    if self._answered is not None:
-                        self._answered.discard(ctx.channel, ctx.ts)
-            else:
+            if not outcome.ok:
                 turn.stream.close()
+            elif not self._drains.start(
+                (ctx.channel, ctx.ts), turn.scope, lambda: self._drain_followups(turn), turn.stream.close,
+            ):
+                turn.stream.close()
+                self._audit.record(
+                    IncidentKind.FOLLOWUP_REFUSED.value, channel=ctx.channel, thread_ts=ctx.thread_ts,
+                )
         return outcome
+
+    def followup_busy_scopes(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Threads and whole channels whose session still posts follow-up
+        results. The worker leaves their requests queued until it ends."""
+        if self._followup is None:
+            return frozenset(), frozenset()
+        return self._drains.busy_scopes()
+
+    def close_followups(self, timeout: float = 5.0) -> None:
+        """Ends every process still posting follow-up results. Called before
+        the stores those posts write to are closed."""
+        if self._followup is None:
+            return
+        self._live_sessions.close()
+        for channel, ts in self._drains.close_all(timeout):
+            self._audit.record(IncidentKind.FOLLOWUP_CLOSED.value, channel=channel, ts=ts)
 
     def _end_followups(self) -> None:
         turn = _FOLLOWUP_TURN.get()
@@ -1103,6 +1120,7 @@ class RequestPipeline:
             _FOLLOWUP_TURN.set(_FollowupTurn(
                 ctx=ctx, principal=principal, request=request, decision=decision, model=model,
                 rich=rich, flat=flat, workdir=workdir, run_id=run_id, start=start, stream=response.followups,
+                scope=DrainScope(ctx.channel, None if scope == SessionScope.CHANNEL else ctx.thread_ts),
             ))
 
         answered_ts = self._answered_through(ctx, taken_in if response.ok else [])

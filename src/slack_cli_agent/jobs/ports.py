@@ -95,7 +95,7 @@ class JobQueue(Protocol):
         """
 
     def claim_next_representative(
-        self, worker_id: str
+        self, worker_id: str, *, skip_threads: Collection[str] = (), skip_channels: Collection[str] = (),
     ) -> tuple[Job | None, list[RequestContext]]:
         """Like `claim_next`, but collapses a thread's queued backlog.
 

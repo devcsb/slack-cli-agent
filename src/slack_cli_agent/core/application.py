@@ -255,7 +255,7 @@ from .access import RequestAccess
 from .channel_kind import is_direct_message_channel
 from .context import RequestContext
 from .errors import AgentError
-from .followup_turns import AnsweredRequests, FollowupPolicy
+from .followup_turns import FollowupPolicy
 from .ingress import IngressService
 from .lifecycle import InflightCounter, InflightRegistry
 from .periodic import PeriodicRunner
@@ -425,9 +425,6 @@ class Application:
         # One registry for the pipeline that opens a running turn and the
         # worker that offers it the thread's new requests.
         self.turn_injection = TurnInjection() if self._settings.inject_running_turn else None
-        # Shared by the pipeline that waits on follow-up results and the
-        # worker that must not requeue those requests on shutdown.
-        self.answered_requests = AnsweredRequests() if self._settings.followup_background_results else None
         # Worker and the state snapshot must share this counter, or the
         # state file always reports 0 in-flight.
         self.inflight = InflightCounter()
@@ -1106,10 +1103,10 @@ class Application:
                 followup=(
                     FollowupPolicy(
                         wait_sec=self._settings.followup_wait_sec, max_posts=self._settings.followup_max_posts,
+                        max_live=self._settings.max_concurrent,
                     )
                     if self._settings.followup_background_results else None
                 ),
-                answered=self.answered_requests,
                 watch_queue=self.watch_jobs(),
                 watch_results=self.watch_results(),
                 response_archive=self.response_archive(),
@@ -1990,7 +1987,7 @@ class Application:
             admin=self._admin_admission(),
             slots=self.concurrency_slots(),
             turn_injection=self.turn_injection,
-            answered=self.answered_requests,
+            busy_scopes=self.pipeline().followup_busy_scopes if self._settings.followup_background_results else None,
         )
         # A marker from before this process started was for the restart
         # that produced it; following it again would loop.
@@ -3055,6 +3052,9 @@ class Application:
         if self._closed:
             return
         self._closed = True
+        if self._pipeline is not None:
+            # Follow-up posts write to the stores closed below.
+            self._pipeline.close_followups()
         if self._roster_refresher is not None:
             # without stopping it, the daemon thread keeps calling Slack until process exit
             self._roster_refresher.stop()

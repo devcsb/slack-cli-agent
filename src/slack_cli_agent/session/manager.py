@@ -36,12 +36,15 @@ ENGINE_CONFIG_REASON = "engine_config"
 #: 거부가 돌아온다. 고칠 대상은 프롬프트 문구다.
 #: Must match ClaudeEngine.parse 의 failure_reason 리터럴.
 MODEL_REFUSAL_REASON = "model_refusal"
+#: The session's process still runs to post follow-up results. A fresh
+#: session would answer without the thread's context while it still posts.
+SESSION_BUSY_REASON = "session_busy"
 
 #: Failures a new session can't get past -- properties of the engine, the
 #: account, its settings, or the prompt text, not of the session.
 NO_RETRY_REASONS = frozenset({
     USAGE_LIMIT_REASON, CAPABILITY_UNMET_REASON, AUTH_FAILURE_REASON, ENGINE_CONFIG_REASON,
-    MODEL_REFUSAL_REASON,
+    MODEL_REFUSAL_REASON, SESSION_BUSY_REASON,
 })
 
 

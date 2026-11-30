@@ -168,6 +168,27 @@ class TestClaimRepresentative:
         # 대표가 매장하며 큐를 비웠으므로 같은 스레드에 더 돌 것이 없다
         assert queue.claim_next_representative("w2") == (None, [])
 
+    def test_비울_스레드는_집지_않고_대기로_둔다(self, queue: SqliteJobQueue) -> None:
+        queue.enqueue(ctx("1.0", "T1"))
+        time.sleep(0.001)
+        queue.enqueue(ctx("2.0", "T2"))
+
+        job, _ = queue.claim_next_representative("w1", skip_threads={"T1"})
+
+        assert job is not None and job.context.thread_ts == "T2"
+        assert queue.claim_next_representative("w2", skip_threads={"T1"}) == (None, [])
+        again, _ = queue.claim_next_representative("w2")
+        assert again is not None and again.context.thread_ts == "T1" and again.attempts == 1
+
+    def test_비울_채널의_요청은_스레드와_상관없이_집지_않는다(self, queue: SqliteJobQueue) -> None:
+        queue.enqueue(ctx("1.0", "1.0", channel="D1"))
+        time.sleep(0.001)
+        queue.enqueue(ctx("2.0", "T2"))
+
+        job, _ = queue.claim_next_representative("w1", skip_channels={"D1"})
+
+        assert job is not None and job.context.channel == "C1"
+
     def test_매장된_건은_맥락이_그대로_복원된다(self, queue: SqliteJobQueue) -> None:
         old = ctx("1.0", "T1")
         queue.enqueue(old)

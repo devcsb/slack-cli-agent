@@ -129,6 +129,10 @@ class IncidentKind(StrEnum):
     FOLLOWUP_TIMEOUT = "followup_timeout"
     #: The follow-up post limit was reached and the process was ended.
     FOLLOWUP_CAP = "followup_cap"
+    #: Too many follow-up posters were live; the process was ended at the first answer.
+    FOLLOWUP_REFUSED = "followup_refused"
+    #: The bot shut down while the process still had background tasks.
+    FOLLOWUP_CLOSED = "followup_closed"
     #: The answer says a task was handed to another bot, and the turn posted
     #: nothing to Slack. Log only.
     HANDOFF_CLAIM_UNBACKED = "handoff_claim_unbacked"

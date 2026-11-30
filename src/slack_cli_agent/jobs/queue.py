@@ -98,7 +98,7 @@ class SqliteJobQueue(SqliteRepository):
         return self._to_job(row, attempts_delta=1, lease=lease)
 
     def claim_next_representative(
-        self, worker_id: str
+        self, worker_id: str, *, skip_threads: Collection[str] = (), skip_channels: Collection[str] = (),
     ) -> tuple[Job | None, list[RequestContext]]:
         """Claim the newest queued job on the next eligible thread, burying the
         older same-thread queued requests behind it.
@@ -115,20 +115,27 @@ class SqliteJobQueue(SqliteRepository):
         Thread selection matches `claim_next`: the thread whose oldest queued
         job has waited longest and which has nothing running, so cross-thread
         fairness is unchanged — only within-thread backlog is collapsed.
+
+        Jobs on `skip_threads` and `skip_channels` stay queued as they are.
         """
         now = self._now()
+        threads, channels = sorted(skip_threads), sorted(skip_channels)
+        skip_sql = "".join((
+            f" AND thread_ts NOT IN ({','.join('?' * len(threads))})" if threads else "",
+            f" AND channel NOT IN ({','.join('?' * len(channels))})" if channels else "",
+        ))
         with self._transaction() as conn:
             head = conn.execute(
-                """
+                f"""
                 SELECT thread_ts FROM jobs
                  WHERE status = ?
                    AND thread_ts NOT IN (
                        SELECT thread_ts FROM jobs WHERE status = ?
-                   )
+                   ){skip_sql}
                  ORDER BY created_at, id
                  LIMIT 1
                 """,
-                (JobStatus.QUEUED.value, JobStatus.RUNNING.value),
+                (JobStatus.QUEUED.value, JobStatus.RUNNING.value, *threads, *channels),
             ).fetchone()
             if head is None:
                 return None, []
