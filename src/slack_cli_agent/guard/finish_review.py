@@ -134,6 +134,23 @@ def _message_text(entry: Mapping[str, object]) -> str:
     return ""
 
 
+def task_notification_row(rows: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
+    """The row that opened this turn when the CLI opened it for a finished
+    background task, else None. Such a row may carry isMeta, so only Stop hook
+    feedback rows are skipped on the way back."""
+    for entry in reversed(rows):
+        if entry.get("type") != "user":
+            continue
+        origin = entry.get("origin")
+        if isinstance(origin, Mapping) and origin.get("kind") == "task-notification":
+            return entry
+        text = _message_text(entry).lstrip()
+        if not text or text.startswith(STOP_HOOK_FEEDBACK_PREFIX):
+            continue
+        return entry if text.startswith(TASK_NOTIFICATION_PREFIX) else None
+    return None
+
+
 def rows_since_last_human_input(rows: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
     """Rows from (and including) the last real human text input onward.
 

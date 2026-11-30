@@ -76,6 +76,7 @@ from slack_cli_agent.guard.finish_review import (
     resolve_verify_max_blocks,
     resolve_verify_settings,
     rows_since_last_human_input,
+    task_notification_row,
     time_left,
     turn_from_transcript_rows,
     verify_claim_keys,
@@ -511,6 +512,12 @@ def main(argv: list[str]) -> int:
         if rows and _is_recipient_retry_turn(rows):
             return 0
         this_turn_rows = rows_since_last_human_input(rows) if rows else []
+        # A turn the CLI opened for a finished background task answers part of
+        # the request: the plan, the left-work judges and the ledger describe
+        # the whole of it, and its counters must not carry the first turn's.
+        notice = task_notification_row(rows) if rows else None
+        followup = notice is not None
+        key_rows = [notice] if notice is not None else this_turn_rows
         turn = turn_from_transcript_rows(
             rows,
             last_assistant_message=payload.get("last_assistant_message"),
@@ -530,7 +537,7 @@ def main(argv: list[str]) -> int:
         turn = replace(
             turn,
             is_full_authority=(os.environ.get("TURN_TIER") or "").strip() == "owner_trusted",
-            pending_ledger=pending_ledger.read(state_dir, session_id) if turn.is_owner_turn else (),
+            pending_ledger=pending_ledger.read(state_dir, session_id) if turn.is_owner_turn and not followup else (),
         )
         block_count = 0
         verify_block_count = 0
@@ -539,7 +546,7 @@ def main(argv: list[str]) -> int:
         flagged_path: Path | None = None
         drafts_path: Path | None = None
         if state_dir is not None:
-            key = _turn_key(session_id, this_turn_rows)
+            key = _turn_key(session_id, key_rows)
             count_path = _count_path(state_dir, key)
             flagged_path = _flagged_path(state_dir, key)
             drafts_path = _drafts_path(state_dir, key)
@@ -549,9 +556,12 @@ def main(argv: list[str]) -> int:
         prior_flagged = _read_flagged(flagged_path)
         prior_drafts = _read_drafts(drafts_path)
 
-        seconds_left = time_left(os.environ)
+        # The turn deadline is stamped once at process start; a follow-up
+        # turn runs after it, bounded by the pipeline's own follow-up wait.
+        seconds_left = None if followup else time_left(os.environ)
         verify_on, verify_model = resolve_verify_settings(os.environ)
-        verifier = ModelClaimVerifier(model=verify_model, ask_left=turn.is_owner_turn) if verify_on else None
+        ask_left = turn.is_owner_turn and not followup
+        verifier = ModelClaimVerifier(model=verify_model, ask_left=ask_left) if verify_on else None
         # The figurative corrector runs on this same draft while decide()
         # (mostly the model verify) runs.
         figurative = None
@@ -568,10 +578,10 @@ def main(argv: list[str]) -> int:
         )
         elapsed = round(time.monotonic() - started, 1)
         final = decision
-        if state_dir is not None or transcript_path:
+        if (state_dir is not None or transcript_path) and not followup:
             plan_args: dict[str, Any] = {
                 "turn": turn, "transcript_path": transcript_path, "state_dir": state_dir,
-                "key": _turn_key(session_id, this_turn_rows), "decision": decision,
+                "key": _turn_key(session_id, key_rows), "decision": decision,
                 "seconds_left": seconds_left, "model": verify_model, "session_id": session_id,
             }
             plan_decision = _run_plan_check(**plan_args) or _run_plan_output_check(**plan_args)
@@ -620,7 +630,7 @@ def main(argv: list[str]) -> int:
                 "verify_block_count": verify_block_count,
             })
 
-        if final.action != "block" and turn.is_owner_turn and turn.has_transcript:
+        if final.action != "block" and turn.is_owner_turn and turn.has_transcript and not followup:
             shipped = payload.get("last_assistant_message") or turn.answer or ""
             _record_ledger(state_dir, session_id, shipped)
             if (verifier is None or verifier.status != "ok") and not pending_ledger.has_ask(shipped):
