@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import replace
 from typing import Any, ClassVar
@@ -10,7 +11,7 @@ from typing import Any, ClassVar
 from test_pipeline import build_pipeline, make_ctx, ok_response
 
 from slack_cli_agent.config.settings import RuntimeSettings
-from slack_cli_agent.core.followup_turns import FollowupPolicy
+from slack_cli_agent.core.followup_turns import CURRENT_REQUEST, FollowupPolicy
 from slack_cli_agent.core.pipeline import NOTICE_FOLLOWUP_TIMEOUT
 from slack_cli_agent.engine.base import Engine, EngineRequest, EngineResponse
 from slack_cli_agent.engine.followup import FollowupStream
@@ -223,3 +224,31 @@ def test_꺼져_있으면_비울_스레드가_없다() -> None:
     pipeline, _ = build_pipeline(responses=[ok_response("답")])
     assert pipeline.followup_busy_scopes() == (frozenset(), frozenset())
     pipeline.close_followups()
+
+
+def test_DM_은_채널_전체를_비운다() -> None:
+    runner = _BackgroundRunner("착수했습니다", [], ends=False)
+    pipeline, _ = _build(runner, FollowupPolicy(wait_sec=5.0, max_posts=3))
+    pipeline.handle(make_ctx(channel="D0AAA"))
+    try:
+        assert pipeline.followup_busy_scopes() == (frozenset(), frozenset({"D0AAA"}))
+    finally:
+        pipeline.close_followups()
+
+
+def test_닫는_중에_세션을_기다리던_요청은_엔진을_띄우지_않는다() -> None:
+    runner = _BackgroundRunner("착수했습니다", [], ends=False)
+    pipeline, _ = _build(runner, FollowupPolicy(wait_sec=5.0, max_posts=3))
+    pipeline.handle(make_ctx())
+    results: list[bool] = []
+
+    def wait() -> None:
+        CURRENT_REQUEST.set(("C1", "1700000009.000100"))
+        results.append(pipeline._live_sessions.busy("sess-1", 5.0))
+
+    waiter = threading.Thread(target=wait)
+    waiter.start()
+    time.sleep(0.2)
+    pipeline.close_followups()
+    waiter.join(5)
+    assert results == [True]

@@ -814,6 +814,18 @@ class TestClose:
         with pytest.raises(sqlite3.ProgrammingError):
             conn.execute("SELECT 1")
 
+    def test_후속_게시를_DB_보다_먼저_닫는다(self, app: Application, monkeypatch: pytest.MonkeyPatch) -> None:
+        conn = app.database.connect()
+        closed_while: list[bool] = []
+
+        def close_followups() -> None:
+            conn.execute("SELECT 1")
+            closed_while.append(True)
+
+        monkeypatch.setattr(app.pipeline(), "close_followups", close_followups)
+        app.close()
+        assert closed_while == [True]
+
     def test_close_를_두_번_불러도_예외가_없다(self, app: Application) -> None:
         app.close()
         app.close()
