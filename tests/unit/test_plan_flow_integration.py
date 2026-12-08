@@ -116,7 +116,8 @@ def _effective_workers(path: Path) -> set[str]:
     from slack_cli_agent.config.default_agents import ADVISOR_NAME
 
     profile = Profile._read(path)
-    return set(profile.agents_for(profile.primary_engine)) - {ADVISOR_NAME}
+    agents = profile.agents_for(profile.primary_engine, engine_takes_subagents=True)
+    return set(agents) - {ADVISOR_NAME}
 
 
 def test_플래너_WORKERS_가_프로필_작업자와_FLOW_NOTE_와_같다() -> None:
@@ -125,6 +126,9 @@ def test_플래너_WORKERS_가_프로필_작업자와_FLOW_NOTE_와_같다() -> 
     note = PromptLibrary(Path("/does/not/exist")).text("FLOW_DELEGATION_NOTE")
     named = set(re.findall(r'subagent_type="(\w+)"', note))
     assert set(plan_start.WORKERS) == named
+    # The committed example keeps this on the path CI takes; the operational
+    # profile is read on top of it only where it exists.
+    assert set(plan_start.WORKERS) <= _effective_workers(EXAMPLE)
     shinji = REPO / "profiles" / "shinji.json"
     if shinji.exists():
         assert set(plan_start.WORKERS) <= _effective_workers(shinji)
