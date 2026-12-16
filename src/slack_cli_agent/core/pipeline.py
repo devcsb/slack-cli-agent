@@ -108,6 +108,7 @@ from ..slack.origin_alive import OriginAliveChecker
 from ..slack.tool_post import ToolPostMerger
 from ..slack.transcribe import TranscribeFn, transcribe_files
 from ..slack.transcript import CurrentMessage, recent_for_turn
+from .audit_execution_path import execution_path_fields
 from .channel_kind import is_direct_message_channel
 from .context import RequestContext
 from .errors import ConfigError, PartialPostError
@@ -149,6 +150,7 @@ from .pipeline_reply import (
 )
 from .ports import HandleOutcome
 from .source_state import changed_since_boot
+from .turn_decisions import is_owner_dm_turn, turn_token_warning
 
 log = logging.getLogger(__name__)
 
@@ -789,6 +791,7 @@ class RequestPipeline(ReplyStageMixin, IntakeAckStageMixin):
             request_id=request_id,
             turn_tier=tier,
             mcp_selection=mcp_selection,
+            interactive_session=is_owner_dm_turn(principal, ctx.channel),
             # Opaque to the engine layer: forwarded only so an MCP server whose
             # turn_env names a `channel` key gets this turn's channel as env,
             # and one naming `turn_id` gets this turn's key for its audit row.
@@ -1787,8 +1790,7 @@ class RequestPipeline(ReplyStageMixin, IntakeAckStageMixin):
         if turn.tier:
             extra["tier"] = turn.tier
         if answer is not None:
-            extra["answer"] = answer.body
-            extra["question"] = answer.question
+            extra.update(answer=answer.body, question=answer.question)
             # The answer's own message ts, not the thread parent post()
             # returns: matching on the parent picked a later reply's record
             # when the parent itself was flagged. Every chunk is
@@ -1801,21 +1803,21 @@ class RequestPipeline(ReplyStageMixin, IntakeAckStageMixin):
         # "same as asked" in the troubleshooting table.
         if response.model_actual:
             extra["model_actual"] = response.model_actual
+        plan_session = (model_usage.session_id if model_usage else None) or decision.session_id
         model_usage_record = model_usage_audit(model_usage.table) if model_usage else None
         if model_usage_record:
             extra[MODEL_USAGE_KEY] = model_usage_record
             # The session the table counts. After a context reset or a
             # failed run it can differ from the row's session_id, and the
             # rollup subtracts within one session.
-            session = (model_usage.session_id if model_usage else None) or decision.session_id
-            if session:
-                extra[MODEL_USAGE_SESSION_KEY] = session
+            if plan_session:
+                extra[MODEL_USAGE_SESSION_KEY] = plan_session
         if failure:
             extra["failure"] = failure
         if failure_detail:
             extra["failure_detail"] = str(failure_detail)
         extra.update(self._route_shadow_fields(ctx, decision.resume))
-        plan_session = (model_usage.session_id if model_usage else None) or decision.session_id
+        extra.update(execution_path_fields(turn.request.interactive_session, response.raw))
         if turn.ack is not None:
             extra.update(turn.ack.outcome.audit_fields())
         extra.update(self._plan_workflow_fields(
@@ -2142,25 +2144,6 @@ _SYSTEM_PROMPT_RESET_NOTE = (
     "대화이고, 앞선 답도 그 안에 있습니다. 앞선 답은 바뀌기 전 지침으로 쓴 것이니 "
     "이번 답은 지금 지침을 따릅니다.]"
 )
-
-
-def turn_token_warning(response: EngineResponse, warn_at: int) -> str:
-    """Logged rather than blocking the answer: cutting the turn at a limit
-    would lose its answer.
-    """
-    usage = response.usage
-    if warn_at <= 0 or usage is None:
-        return ""
-    total = (
-        int(usage.input_tokens or 0)
-        + int(usage.cache_read_tokens or 0)
-        + int(usage.cache_creation_tokens or 0)
-        + int(usage.output_tokens or 0)
-    )
-    if total < warn_at:
-        return ""
-    calls = response.turns if isinstance(response.turns, int) and response.turns > 0 else 1
-    return f"턴 토큰 {total} 이 임계 {warn_at} 을 넘었다 (엔진 호출 {calls}회)"
 
 
 
