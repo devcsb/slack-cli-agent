@@ -25,6 +25,13 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ..guard.plan_agent import is_planner_call, timing_tool_name
 from .codex import CODEX_USAGE_KEY_MAP
+from .gemini_proto import (  # noqa: F401
+    GEMINI_MODEL_STEP,
+    GEMINI_TOOL_STEP,
+    GEMINI_USER_STEP,
+    _gemini_step_ts,
+    _gemini_tool_brief,
+)
 
 log = logging.getLogger(__name__)
 
@@ -799,6 +806,85 @@ class CodexTranscriptReader(SessionTranscriptReader):
                 events.append(event)
         return events
 
+    def read_timing(self, session_id: str, since_ts: float | None = None) -> list[TimingEvent]:
+        """Timing events with the call ids rollout lines carry.
+
+        One model response writes its tool calls back to back before any
+        output, so the calls between two outputs share a message id.
+        """
+        path = self.find_transcript_path(session_id)
+        if path is None:
+            return []
+        events: list[TimingEvent] = []
+        response_seq = 0
+        in_call_batch = False
+        for ts, data in sorted(_read_timestamped_lines(path), key=lambda item: item[0]):
+            payload = data.get("payload")
+            if data.get("type") != "response_item" or not isinstance(payload, dict):
+                continue
+            if since_ts is not None and ts < since_ts:
+                continue
+            parsed = self._event_from_response_item(ts, payload)
+            if parsed is None:
+                continue
+            if parsed.kind == "tool_use":
+                if not in_call_batch:
+                    response_seq += 1
+                in_call_batch = True
+                call_id = str(payload.get("call_id") or f"#{len(events)}")
+                name = parsed.brief.split(" ", 1)[0] if parsed.brief else "?"
+                events.append(TimingEvent(
+                    ts=ts, kind="tool_use", tool_uses=((call_id, name),), message_id=f"r{response_seq}",
+                ))
+                continue
+            in_call_batch = False
+            if parsed.kind == "tool_result":
+                result_id = payload.get("call_id")
+                events.append(TimingEvent(
+                    ts=ts, kind="tool_result", tool_results=(str(result_id),) if result_id else (),
+                ))
+            else:
+                events.append(TimingEvent(ts=ts, kind="assistant" if parsed.role == "assistant" else "other"))
+        return events
+
+    def turn_tool_usage(
+        self, session_id: str, since_ts: float,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+        """(called, blocked) tool names at or after since_ts, one per call.
+
+        Codex exposes a single `exec` tool, so the names are all exec. The
+        rollout records no hook refusals, so blocked is always empty.
+        """
+        path = self.find_transcript_path(session_id)
+        if path is None:
+            return None
+        called: list[str] = []
+        for ts, data in sorted(_read_timestamped_lines(path), key=lambda item: item[0]):
+            payload = data.get("payload")
+            if ts < since_ts or data.get("type") != "response_item" or not isinstance(payload, dict):
+                continue
+            if payload.get("type") in ("custom_tool_call", "function_call"):
+                namespace = payload.get("namespace")
+                name = str(payload.get("name") or "?")
+                called.append(f"{namespace}.{name}" if namespace else name)
+        return tuple(called), ()
+
+    def turn_model(self, session_id: str, since_ts: float) -> str | None:
+        """Model of the last turn_context at or after since_ts; `codex exec
+        --json` events carry no model name, the rollout does."""
+        path = self.find_transcript_path(session_id)
+        if path is None:
+            return None
+        model: str | None = None
+        for ts, data in sorted(_read_timestamped_lines(path), key=lambda item: item[0]):
+            payload = data.get("payload")
+            if ts < since_ts or data.get("type") != "turn_context" or not isinstance(payload, dict):
+                continue
+            value = payload.get("model")
+            if isinstance(value, str) and value:
+                model = value
+        return model
+
     @staticmethod
     def _event_from_response_item(ts: float, payload: Mapping[str, Any]) -> TranscriptEvent | None:
         item_type = payload.get("type")
@@ -851,159 +937,6 @@ class CodexTranscriptReader(SessionTranscriptReader):
             cache_read_tokens=int(cache_read) if isinstance(cache_read, (int, float)) else last.cache_read_tokens,
             request_id=str(request_id) if request_id is not None else last.request_id,
         )
-
-
-#: step_type values seen in real conversation DBs. The format is internal to
-#: the Antigravity CLI and undocumented, so an unknown value is kept as a
-#: plain assistant turn rather than dropped.
-GEMINI_USER_STEP = 14
-GEMINI_MODEL_STEP = 15
-GEMINI_TOOL_STEP = 132
-
-#: protobuf caps a varint at 64 bits, which is 10 bytes. Anything longer is
-#: corrupt, and without the cap a garbled run reads as an absurd number
-#: instead of failing.
-MAX_VARINT_BYTES = 10
-
-
-def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
-    value = shift = 0
-    for read in range(MAX_VARINT_BYTES):
-        if pos >= len(data):
-            break
-        byte = data[pos]
-        # The tenth byte carries the top bit of a 64-bit value, so anything
-        # above 0x01 there overflows — length alone doesn't bound it.
-        if read == MAX_VARINT_BYTES - 1 and byte > 0x01:
-            break
-        value |= (byte & 0x7F) << shift
-        pos += 1
-        if not byte & 0x80:
-            return value, pos
-        shift += 7
-    raise ValueError("varint 이 끝나지 않았다")
-
-
-def _as_signed64(value: int) -> int:
-    """protobuf writes a negative int64 as its two's-complement varint."""
-    return value - (1 << 64) if value >= 1 << 63 else value
-
-
-def _gemini_step_ts(metadata: bytes | None) -> float | None:
-    """Reads the protobuf Timestamp field 1 of metadata.
-
-    Found by field number rather than by position: protobuf does not
-    promise an order, so reading the head byte would drop every row the
-    day the CLI adds a field before this one. Only the seconds are taken
-    — the rest of metadata is the tool payload and an opaque blob, and
-    reverse-engineering those adds a second thing to break per CLI update
-    for no extra signal.
-
-    Seconds and nanos are both read: truncating to whole seconds pushed
-    every step onto a second boundary, and the gaps then summed past the total
-    span.
-    """
-    if not metadata:
-        return None
-    inner = _proto_field(metadata, 1)
-    if not inner:
-        return None
-    try:
-        seconds = _proto_varint_field(inner, 1)
-        nanos = _proto_varint_field(inner, 2)
-    except ValueError:
-        return None
-    # `is None` rather than falsy: epoch 0 is a real time, and dropping it
-    # would silently lose a whole session.
-    if seconds is None:
-        return None
-    return float(_as_signed64(seconds)) + (_as_signed64(nanos) / 1e9 if nanos is not None else 0.0)
-
-
-def _proto_field(data: bytes, field: int) -> bytes | None:
-    """The first length-delimited field with that number, or None.
-
-    A declared length past the end of the buffer means the value is
-    truncated; returning what is there would pass a cut-off value off as
-    whole. Groups (wire types 3 and 4) are deprecated and the CLI does not
-    use them — meeting one stops the scan rather than guessing its extent.
-    """
-    pos = 0
-    while pos < len(data):
-        try:
-            tag, pos = _read_varint(data, pos)
-        except ValueError:
-            return None
-        wire = tag & 0x07
-        if wire == 2:
-            try:
-                length, pos = _read_varint(data, pos)
-            except ValueError:
-                return None
-            if pos + length > len(data):
-                return None
-            chunk = data[pos : pos + length]
-            if tag >> 3 == field:
-                return chunk
-            pos += length
-        elif wire == 0:
-            try:
-                _, pos = _read_varint(data, pos)
-            except ValueError:
-                return None
-        elif wire == 5:
-            pos += 4
-        elif wire == 1:
-            pos += 8
-        else:
-            return None
-    return None
-
-
-def _proto_varint_field(data: bytes, field: int) -> int | None:
-    """The first varint field with that number. Raises on a corrupt varint."""
-    pos = 0
-    while pos < len(data):
-        tag, pos = _read_varint(data, pos)
-        wire = tag & 0x07
-        if wire == 0:
-            value, pos = _read_varint(data, pos)
-            if tag >> 3 == field:
-                return value
-        elif wire == 2:
-            length, pos = _read_varint(data, pos)
-            if pos + length > len(data):
-                return None
-            pos += length
-        elif wire == 5:
-            pos += 4
-        elif wire == 1:
-            pos += 8
-        else:
-            return None
-    return None
-
-
-#: step_payload nests the tool call as field 5 -> field 4, and the name is
-#: field 2 of that (field 1 is the call id). There is no published schema to
-#: check this against.
-GEMINI_TOOL_PATH = (5, 4, 2)
-
-
-def _gemini_tool_brief(payload: bytes | None) -> str:
-    if not payload:
-        return ""
-    data: bytes | None = payload
-    for field in GEMINI_TOOL_PATH:
-        if data is None:
-            return ""
-        data = _proto_field(data, field)
-    if data is None:
-        return ""
-    try:
-        return data.decode()
-    except UnicodeDecodeError:
-        return ""
 
 
 class GeminiTranscriptReader(SessionTranscriptReader):
