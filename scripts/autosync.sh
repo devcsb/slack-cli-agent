@@ -63,12 +63,32 @@ supervised() {
   fi
 }
 
+# A booted bot without a supervisor stays on its old commit with no error anywhere,
+# so the owner hears about it once per bot.
+report_unsupervised() {
+  local dir="$1" name
+  name="$(name_of "$dir")"
+  [ -f "$dir/worker.boot.json" ] || return 0
+  [ -e "$STATE/unsupervised-$name" ] && return 0
+  local reason="$name 감독이 등록되지 않아 자동 반영에서 빠진다. 등록은 tools/register-launchd.sh $name supervisor"
+  say "$reason"
+  if "$dir/venv/bin/python" "$CO/tools/notify-owner.py" "$name" \
+    "자동 반영($(hostname -s)) : $reason" >/dev/null 2>&1; then
+    : > "$STATE/unsupervised-$name"
+  else
+    say "소유자 알림 실패. 다음 회차에 다시 보낸다"
+  fi
+}
+
 bots=()
 for dir in "$HOME"/.*/; do
   dir="${dir%/}"
   [ -x "$dir/venv/bin/python" ] || continue
   [ "$(install_root_of "$dir")" = "$CO" ] || continue
-  supervised "$(name_of "$dir")" || continue
+  if ! supervised "$(name_of "$dir")"; then
+    report_unsupervised "$dir"
+    continue
+  fi
   bots+=("$dir")
 done
 [ "${#bots[@]}" -gt 0 ] || exit 0
