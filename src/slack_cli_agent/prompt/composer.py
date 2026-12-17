@@ -8,16 +8,36 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
-from .knowledge import LEARN_MARK, LEARN_NOTE_COUNT, LEARN_NOTE_COUNT_FIXED, KnowledgeLoader
+from .flow_sections import FlowSection, MainAckSection
+from .knowledge import (
+    KNOWLEDGE_SELECTED,
+    LEARN_MARK,
+    LEARN_NOTE_COUNT,
+    LEARN_NOTE_COUNT_FIXED,
+    KnowledgeLoader,
+)
 from .library import PromptLibrary
+from .request_header import channel_knowledge_text, render_request_header
 from .sections import (
+    AdvisorSection,
+    AskerSection,
+    AskSection,
     AuthoritySection,
     BudgetAwareSection,
+    ChannelModeSection,
     CompositionContext,
+    GoalSection,
     KnowledgeSection,
+    ParallelToolCallsSection,
+    PresentPeopleSection,
     PromptSection,
+    ReviewFormatSection,
+    SilenceRuleSection,
     SlackFormatSection,
-    render_request_header,
+    TrustedSection,
+    TurnTierSection,
+    WatchSection,
+    WorkStyleSection,
 )
 
 
@@ -62,6 +82,33 @@ class PromptBudgetReport:
         }
 
 log = logging.getLogger(__name__)
+
+STATIC = "static"
+SESSION = "session"
+TURN = "turn"
+
+#: Sections whose text follows the channel's configuration, so it differs
+#: between channels of one tier. With a request header they ride the header of
+#: the turn that opens a session instead of the system prompt, which keeps
+#: the system prompt the same for every channel of a tier. The conversation
+#: keeps them from there on.
+_SESSION_SECTIONS = (
+    ChannelModeSection, GoalSection, AdvisorSection, AskSection, WorkStyleSection,
+    ParallelToolCallsSection, FlowSection, MainAckSection, WatchSection, TrustedSection,
+    AuthoritySection, ReviewFormatSection,
+)
+#: Sections whose text follows this one message, so a resumed turn needs the
+#: current value: the header of every turn carries them.
+_TURN_SECTIONS = (TurnTierSection, SilenceRuleSection, AskerSection, PresentPeopleSection)
+
+
+def placement(section: PromptSection) -> str:
+    """Where a section's text goes when the request carries a header."""
+    if isinstance(section, KnowledgeSection):
+        return SESSION if section.part == KNOWLEDGE_SELECTED else STATIC
+    if isinstance(section, _SESSION_SECTIONS):
+        return SESSION
+    return TURN if isinstance(section, _TURN_SECTIONS) else STATIC
 
 #: Derived in docs/instruction-budget.md from the smallest supported context, never from
 #: how large the prompt happens to be today.
@@ -109,6 +156,8 @@ class SystemPromptComposer:
         # is reserved here to keep the composed order unchanged.
         deferred: list[tuple[int, BudgetAwareSection]] = []
         for section in self._sections:
+            if ctx.request_header and placement(section) != STATIC:
+                continue
             if not section.applies_to(full_ctx):
                 continue
             if isinstance(section, BudgetAwareSection):
@@ -167,7 +216,8 @@ class SystemPromptComposer:
         attachments, the unaddressed flag, the thread ts and the watch run id.
         What stays is what a conversation keeps from turn to turn: the
         persona, mode, format, authority and tier text, the fixed knowledge
-        documents, the channel and the speaker's grants. Learned lines are
+        documents (the channel's own ones included, though they travel in the
+        request header), the channel and the speaker's grants. Learned lines are
         left out too: the learner adds one at night, and a channel that
         carries them in its prompt (chat) would otherwise reset every open
         session. Where they are deferred, the count in the note is fixed.
@@ -178,16 +228,63 @@ class SystemPromptComposer:
             people=(), files=(), missed_files=0, request_excerpts="",
         )
         text, _ = self.compose_with_report(stable)
+        if stable.request_header:
+            text += "\n\n" + self.moved_channel_knowledge(stable)
+            text += "\n\n" + self._moved_text(stable, SESSION)
         text = "\n".join(line for line in text.split("\n") if LEARN_MARK not in line)
         text = LEARN_NOTE_COUNT.sub(LEARN_NOTE_COUNT_FIXED, text)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def request_header(self, ctx: CompositionContext) -> str:
         """The user-prompt header for a ctx composed with request_header=True
-        (sections.render_request_header)."""
-        return render_request_header(
+        (request_header.render_request_header): the per-request values, plus
+        the sections placement() moved out of the system prompt. The session
+        ones go on the turn that opens a session, the per-turn ones on every turn.
+        """
+        full = replace(ctx, library=self._library, knowledge=self._knowledge)
+        moved = [self._moved_text(full, TURN)] if full.request_header else []
+        if full.request_header and full.session_header:
+            moved.insert(0, self._moved_text(full, SESSION))
+        return render_request_header(full, tuple(text for text in moved if text))
+
+    def moved_channel_knowledge(self, ctx: CompositionContext) -> str:
+        return channel_knowledge_text(
             replace(ctx, library=self._library, knowledge=self._knowledge),
         )
+
+    def moved_knowledge(self, ctx: CompositionContext) -> str:
+        """The knowledge documents a ctx composed with request_header=True
+        leaves out of the system prompt: the channel's own and the ones the
+        request's words picked."""
+        full = replace(ctx, library=self._library, knowledge=self._knowledge)
+        picked = "".join(
+            section.render_within(full, -1).text
+            for section in self._sections
+            if isinstance(section, KnowledgeSection) and placement(section) == SESSION
+        )
+        return "\n\n".join(
+            text for text in (self.moved_channel_knowledge(ctx), picked.strip()) if text
+        )
+
+    def _format_value(self, ctx: CompositionContext) -> str:
+        for section in self._sections:
+            if isinstance(section, SlackFormatSection) and section.applies_to(ctx):
+                return section.render(ctx)
+        return ""
+
+    def _moved_text(self, ctx: CompositionContext, where: str) -> str:
+        """What placement() moved to `where`, rendered in section order and
+        substituted the way the system prompt is."""
+        ctx = replace(ctx, library=self._library, knowledge=self._knowledge)
+        parts = []
+        for section in self._sections:
+            if placement(section) != where or not section.applies_to(ctx):
+                continue
+            parts.append(
+                section.render_within(ctx, -1).text if isinstance(section, BudgetAwareSection)
+                else section.render(ctx),
+            )
+        return self._substitute("".join(parts), ctx, self._format_value(ctx)).strip()
 
     def knowledge_paths(self, ctx: CompositionContext) -> tuple[str, ...]:
         """Paths of the knowledge documents this request's system prompt carries."""
