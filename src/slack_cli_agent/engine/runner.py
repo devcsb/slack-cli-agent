@@ -73,7 +73,7 @@ from .switch_notice import recovery_dm_body, switch_dm_body
 from .switcher import EngineSwitcher
 from .turn_files import PROMPT_ENV_NAMES, prompt_manifest_env, write_review_knowledge
 from .turn_id import with_default_turn_id
-from .warm import WARM_TURNS, WarmCapable, WarmTurn, engine_can_warm, warm_form_of
+from .warm import WARM_TURNS, WarmCapable, WarmTurn, engine_can_warm, warm_executor
 
 if TYPE_CHECKING:
     from ..config.profile import AgentDefinition, EngineSpec
@@ -256,7 +256,7 @@ class EngineRunner:
         knowledge_file: Path | None = None
         try:
             request, policy, _ = self._resolve(engine, request)
-            timeout = timeout_sec if timeout_sec is not None else self._settings.request_timeout_sec
+            timeout = timeout_sec or request.timeout_sec or self._settings.request_timeout_sec
             request = with_default_turn_id(dataclasses.replace(request, timeout_sec=timeout))
             source, knowledge_file = self._turn_source(request, timeout)
             engine.prepare(request)
@@ -273,7 +273,8 @@ class EngineRunner:
             log.warning("엔진 미리 띄우기에 실패해 기존 방식으로 실행한다", exc_info=True)
             return
         WARM_TURNS.put(
-            request.request_id, WarmTurn(process, argv, env, request.review_knowledge, knowledge_file),
+            request.request_id,
+            WarmTurn(process, argv, env, request.review_knowledge, knowledge_file, str(request.workdir), timeout),
         )
 
     def cancel_warm(self, request_id: str) -> None:
@@ -372,12 +373,7 @@ class EngineRunner:
             execute = self._run if transport is None else transport.run
             warm = WARM_TURNS.take(attempt.request_id) if index == 0 and attempt.request_id else None
             if warm is not None:
-                same = warm.matches(warm_form_of(engine, cmd, attempt), extra["env"], attempt.review_knowledge)
-                if sink is None and same:
-                    execute = warm.run
-                else:
-                    log.info("미리 띄운 엔진이 이번 호출과 달라 버리고 새로 띄운다 : request=%s", attempt.request_id)
-                    warm.cancel()
+                execute = warm_executor(warm, engine, cmd, attempt, extra, attempt_timeout, execute)
             try:
                 completed = execute(
                     cmd, cwd=str(attempt.workdir), timeout=attempt_timeout, **extra,
