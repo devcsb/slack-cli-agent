@@ -1,4 +1,4 @@
-"""Non-ASCII identifier checker. Rules live in the comment convention section of CLAUDE.md.
+"""Non-ASCII identifier checker. Rules live in the comment convention section of docs/coding-rules.md.
 
 ruff's PLC2401 covers definitions. This also counts uses, and reaches module
 names and file names, which ruff does not read at all.
@@ -199,7 +199,7 @@ def default_targets() -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="비ASCII 식별자 검사기 (CLAUDE.md 참조)")
+    parser = argparse.ArgumentParser(description="비ASCII 식별자 검사기 (docs/coding-rules.md 참조)")
     parser.add_argument("paths", nargs="*", type=Path, help="검사할 파일이나 디렉터리")
     args = parser.parse_args(argv)
 
