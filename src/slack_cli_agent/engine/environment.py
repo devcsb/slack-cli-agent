@@ -48,6 +48,10 @@ CLAUDE_SYNC_TASKS_ENV: Mapping[str, str] = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASK
 #: credential; build() exports it on every engine unless already set.
 RIPGREP_CONFIG_FILE = Path(__file__).resolve().parent.parent / "guard" / "ripgreprc"
 
+#: curl reads $CURL_HOME/.curlrc. The bundled one caps connect and stalled
+#: transfers at 10 seconds; an explicit --max-time on the command line still wins.
+CURL_HOME_DIR = Path(__file__).resolve().parent / "curl"
+
 #: Longest default Bash timeout in seconds. Bot turns cannot use
 #: run_in_background (CLAUDE_SYNC_TASKS_ENV removes it from the tool schema), so a test
 #: run, a commit with hooks or a download that takes over Claude Code's own 120 s default
@@ -241,6 +245,8 @@ class EngineEnvironmentPolicy(ABC):
             env[self.HOME_ENV_VAR] = str(self.home_dir)
         if RIPGREP_CONFIG_FILE.is_file():
             env.setdefault("RIPGREP_CONFIG_PATH", str(RIPGREP_CONFIG_FILE))
+        if (CURL_HOME_DIR / ".curlrc").is_file():
+            env.setdefault("CURL_HOME", str(CURL_HOME_DIR))
         return env
 
     @abstractmethod
