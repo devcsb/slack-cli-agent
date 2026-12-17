@@ -11,6 +11,7 @@ import pytest
 from test_late_addendum import make_checker
 from test_pipeline import (
     FakeAuditLog,
+    FakePublisher,
     FakeWatchQueue,
     build_pipeline,
     fail_response,
@@ -317,11 +318,15 @@ class TestTimeout:
         assert (row["decision"], row["trigger"]) == ("queued", "timeout")
 
     def test_on_timeout_reports_whether_a_resume_was_queued(self, audit, jobs, clock) -> None:
-        assert make(audit, jobs, clock).on_timeout(turn(response=self.timed_out()), lambda text: None) is True
+        assert make(audit, jobs, clock).on_timeout(turn(response=self.timed_out()), lambda text: "1.1").resumed is True
         assert make(audit, jobs, clock, "shadow").on_timeout(
-            turn(response=self.timed_out()), lambda text: None) is False
+            turn(response=self.timed_out()), lambda text: "1.1").resumed is False
         assert make(audit, jobs, clock).on_timeout(
-            turn(response=self.timed_out(), trust=TrustLevel.GENERAL), lambda text: None) is False
+            turn(response=self.timed_out(), trust=TrustLevel.GENERAL), lambda text: "1.1").resumed is False
+
+    def test_on_timeout_reports_whether_the_answer_went_up(self, audit, jobs, clock) -> None:
+        assert make(audit, jobs, clock).on_timeout(turn(response=self.timed_out()), lambda text: "1.1").answered
+        assert not make(audit, jobs, clock).on_timeout(turn(response=self.timed_out()), lambda text: None).answered
 
     def test_a_failed_notice_still_queues(self, audit, jobs, clock, database) -> None:
         def boom(text: str) -> None:
@@ -459,6 +464,15 @@ class TestPipeline:
         pipeline, _, _ = pipeline_with("on", [timeout, timeout], tmp_path, database)
         outcome = pipeline.handle(owner_ctx())
         assert (outcome.ok, outcome.resumed) == (False, True)
+
+    def test_final_timeout_outcome_says_whether_the_answer_went_up(self, tmp_path, database) -> None:
+        timeout = fail_response("timeout", FailureDetail(timeout_sec=900))
+        off, _, _ = pipeline_with("off", [timeout, timeout], tmp_path, database)
+        assert off.handle(owner_ctx()).answered is True
+        mute, _, _ = pipeline_with(
+            "off", [timeout, timeout], tmp_path, database, publisher=FakePublisher(posted_ts=""),
+        )
+        assert mute.handle(owner_ctx()).answered is False
 
     def test_final_timeout_outcome_is_plain_failure_when_off_or_chain_spent(self, tmp_path, database) -> None:
         timeout = fail_response("timeout", FailureDetail(timeout_sec=900))
