@@ -56,6 +56,7 @@ from ..guard.watch import (
     watch_next_check_at,
 )
 from ..observability.audit import IncidentKind
+from ..observability.langfuse_stage_spans import StageSpanPublisher
 from ..observability.progress import ProgressCoordinator
 from ..observability.request_timing import RequestTiming, RequestTimingCalculator
 from ..observability.response_archive import ResponseArchive
@@ -134,7 +135,7 @@ from .pipeline_reply import (
     should_rerun_mentioned_silence,
     should_rerun_owner_silence,
 )
-from .pipeline_slow import slow_request_meta
+from .pipeline_slow import first_reaction_sec, queue_wait_sec, slow_request_meta
 from .pipeline_warm import WarmStageMixin
 from .ports import HandleOutcome
 from .session_turns import SessionTurnLocks, scope_for
@@ -242,7 +243,6 @@ def _domain_applies(workdir: Path | None, home: Path) -> bool:
     except ValueError:
         return True
     return False
-
 
 
 def _spawn_daemon(fn: Callable[[], None]) -> None:
@@ -383,6 +383,7 @@ class RequestPipeline(EngineEnvMixin, ReplyStageMixin, IntakeAckStageMixin, Plan
         # Shows which step is running while the engine works. None means no
         # display at all; with one, each channel's `progress` setting decides.
         progress: ProgressCoordinator | None = None,
+        stage_spans: StageSpanPublisher | None = None,
         now: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         # Injected so a test can state the name instead of matching a uuid.
@@ -518,6 +519,7 @@ class RequestPipeline(EngineEnvMixin, ReplyStageMixin, IntakeAckStageMixin, Plan
         self._response_archive = response_archive
         self._thread_ledger = thread_ledger
         self._progress = progress
+        self._stage_spans = stage_spans
         self._now = now
         self._monotonic = monotonic
         self._awaiting = awaiting
@@ -1604,6 +1606,8 @@ class RequestPipeline(EngineEnvMixin, ReplyStageMixin, IntakeAckStageMixin, Plan
             extra["time_breakdown"] = turn.timing.as_audit_dict()
             extra.update(turn.timing.tool_audit_fields())
             extra["stage_sec"] = turn.stages.as_audit_dict()
+            if self._stage_spans is not None and posted:
+                self._stage_spans.publish(turn.start, extra["stage_sec"])
         if turn.context_reset and turn.context_reset_reason:
             extra["context_reset_reason"] = turn.context_reset_reason
         # Left out when unknown, the same way model_actual is, so a missing key
@@ -1654,8 +1658,8 @@ class RequestPipeline(EngineEnvMixin, ReplyStageMixin, IntakeAckStageMixin, Plan
             effort=turn.effort,
             elapsed=turn.elapsed,
             ok=not failure,
-            first_reaction_sec=self._first_reaction_sec(ctx),
-            queue_wait_sec=self._queue_wait_sec(ctx),
+            first_reaction_sec=first_reaction_sec(ctx),
+            queue_wait_sec=queue_wait_sec(ctx),
             usage=response.usage.as_audit_dict() if response.usage is not None else None,
             user=ctx.user,
             turns=response.turns,
@@ -1744,24 +1748,6 @@ class RequestPipeline(EngineEnvMixin, ReplyStageMixin, IntakeAckStageMixin, Plan
             )
         except Exception as exc:  # noqa: BLE001 — an audit-log failure must not mask the original processing failure
             log.warning("최소 감사 기록 실패 : %s", exc)
-
-    @staticmethod
-    def _first_reaction_sec(ctx: RequestContext) -> float | None:
-        if ctx.first_reaction_at is None:
-            return None
-        try:
-            return ctx.first_reaction_at - float(ctx.ts)
-        except (TypeError, ValueError):
-            return None
-
-    @staticmethod
-    def _queue_wait_sec(ctx: RequestContext) -> float | None:
-        if not ctx.requeued or ctx.queued_at is None:
-            return None
-        try:
-            return time.time() - ctx.queued_at
-        except TypeError:
-            return None
 
 
 @dataclass
