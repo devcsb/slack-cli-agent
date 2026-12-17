@@ -38,6 +38,10 @@ _REAL_SLEEP = time.sleep
 
 _Mark = Callable[[str, str], None]
 
+ORPHAN_MARK_WINDOW_SEC = 6 * 3600.0
+ORPHAN_MARK_MAX_LOOKUPS = 50
+IN_PROGRESS_MARKS = frozenset({"eyes", "hourglass"})
+
 log = logging.getLogger(__name__)
 
 
@@ -76,6 +80,7 @@ class Worker:
         self._catchup = catchup
         self._markers = markers
         self._watch_jobs = watch_jobs
+        self._orphans_checked = False
         self._admin = admin
         self._settings = settings
         self._worker_id = worker_id
@@ -442,7 +447,35 @@ class Worker:
             self._markers.mark_waiting(context.channel, target)
         for context in result.failed:
             self._markers.mark_failed(context.channel, reaction_ts(context))
+        if not self._orphans_checked:
+            self._orphans_checked = True
+            try:
+                self.settle_orphaned_resume_marks()
+            except Exception:
+                log.warning("끝난 체인의 원 메시지 표식 정리 실패", exc_info=True)
         return result
+
+    def settle_orphaned_resume_marks(self) -> int:
+        """Settles an origin message a finished chain left on eyes or hourglass.
+
+        The step's result is stored before its mark is placed, so a process that
+        died in between leaves a finished chain whose origin still reads as in
+        progress, and nothing else ever revisits it.
+        """
+        settled = 0
+        tails = self._queue.resume_chain_tails(self._now() - ORPHAN_MARK_WINDOW_SEC)
+        for tail in tails[-ORPHAN_MARK_MAX_LOOKUPS:]:
+            channel, target = tail.context.channel, reaction_ts(tail.context)
+            marks = self._markers.current_marks(channel, target)
+            if not marks or not marks & IN_PROGRESS_MARKS:
+                continue
+            if self._watch_jobs is not None and self._watch_jobs.active_watch(channel, target):
+                continue
+            (self._markers.mark_done if tail.ok else self._markers.mark_failed)(channel, target)
+            settled += 1
+        if settled:
+            log.warning("체인이 끝났는데 진행 표식이 남은 원 메시지 %d건을 정리했다", settled)
+        return settled
 
     def _admit(
         self, contexts: Sequence[RequestContext]

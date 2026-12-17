@@ -247,3 +247,90 @@ class TestHandlerRunsUnderItsClaim:
 
         assert len(seen) == 1 and seen[0] is not None and seen[0].lease
         assert current_fence() is None
+
+
+class TestSettleOrphanedResumeMarks:
+    ORIGIN = "1700000001.000100"
+
+    @staticmethod
+    def reactions(client, names: list[str]) -> None:
+        client.reactions_get = lambda channel, timestamp: {"message": {"reactions": [{"name": n} for n in names]}}
+
+    def resume(self, n: int) -> RequestContext:
+        from slack_cli_agent.core.auto_resume import synthetic_ts
+
+        return RequestContext(
+            channel="C1", user="U1", ts=synthetic_ts(self.ORIGIN, n), thread_ts=self.ORIGIN, text="이어서",
+            extra={AUTO_RESUME_KEY: {"n": n, "origin_ts": self.ORIGIN, "origin_start": 1.0}},
+        )
+
+    def finish_tail(self, queue, *, ok: bool = True, failure: str = "") -> None:
+        queue.enqueue(self.resume(1))
+        job = queue.claim_next("w")
+        assert job is not None
+        queue.complete(job.id, ok, failure, lease=job.lease)
+
+    def test_a_finished_chain_tail_that_left_eyes_on_the_origin_is_settled_done(self, database) -> None:
+        worker, queue, client = make_worker(database=database)
+        self.finish_tail(queue)
+        self.reactions(client, ["eyes"])
+
+        worker.settle_orphaned_resume_marks()
+
+        assert ("add", "C1", self.ORIGIN, "white_check_mark") in client.calls
+        assert ("remove", "C1", self.ORIGIN, "eyes") in client.calls
+
+    def test_a_failed_tail_settles_the_origin_failed(self, database) -> None:
+        worker, queue, client = make_worker(database=database)
+        self.finish_tail(queue, ok=False, failure="boom")
+        self.reactions(client, ["eyes"])
+
+        worker.settle_orphaned_resume_marks()
+
+        assert ("add", "C1", self.ORIGIN, "x") in client.calls
+
+    def test_an_origin_that_already_has_its_final_mark_is_left_alone(self, database) -> None:
+        worker, queue, client = make_worker(database=database)
+        self.finish_tail(queue)
+        self.reactions(client, ["white_check_mark"])
+
+        worker.settle_orphaned_resume_marks()
+
+        assert client.calls == []
+
+    def test_a_chain_with_a_later_step_still_queued_is_left_alone(self, database) -> None:
+        worker, queue, client = make_worker(database=database)
+        self.finish_tail(queue)
+        queue.enqueue(self.resume(2))
+        self.reactions(client, ["eyes"])
+
+        worker.settle_orphaned_resume_marks()
+
+        assert client.calls == []
+
+    def test_a_failure_to_read_the_chains_does_not_break_reclaim(self, database) -> None:
+        worker, queue, _ = make_worker(database=database)
+
+        def broken(since: float) -> list:
+            raise RuntimeError("db")
+
+        queue.resume_chain_tails = broken
+        worker.reclaim()
+
+    def test_only_the_first_reclaim_looks_for_orphans(self, database) -> None:
+        worker, queue, client = make_worker(database=database)
+        self.finish_tail(queue)
+        self.reactions(client, ["eyes"])
+        worker.reclaim()
+        calls = len(client.calls)
+        worker.reclaim()
+        assert len(client.calls) == calls
+
+    def test_a_plain_message_that_mentions_the_key_is_not_a_chain(self, database) -> None:
+        worker, queue, client = make_worker(database=database)
+        queue.enqueue(RequestContext(channel="C1", user="U1", ts="1.1", thread_ts="1.1", text='"auto_resume"'))
+        job = queue.claim_next("w")
+        queue.complete(job.id, True, "", lease=job.lease)
+        self.reactions(client, ["eyes"])
+        worker.reclaim()
+        assert client.calls == []
