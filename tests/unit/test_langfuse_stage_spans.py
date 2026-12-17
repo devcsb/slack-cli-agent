@@ -138,3 +138,74 @@ def test_a_spawn_failure_never_reaches_the_caller(tmp_path: Path) -> None:
     StageSpanPublisher(enabled=True, env_file=str(_env_file(tmp_path)), spawn=no_thread).publish(
         "C1", "1700.01", START, STAGES
     )
+
+
+def test_stalled_otlp_keeps_sender_threads_bounded(tmp_path: Path) -> None:
+    release = threading.Event()
+    started = threading.Event()
+
+    def stalled_post(*args) -> None:
+        started.set()
+        release.wait(10)
+
+    publisher = StageSpanPublisher(
+        enabled=True, env_file=str(_env_file(tmp_path)), http_post=stalled_post
+    )
+    before = threading.active_count()
+    try:
+        for i in range(60):
+            publisher.publish("C1", f"1700.{i:02d}", START, STAGES)
+        assert started.wait(5)
+        assert threading.active_count() - before <= 8
+        assert publisher.dropped > 0
+    finally:
+        release.set()
+
+
+def test_publish_does_not_block_while_otlp_is_stalled(tmp_path: Path) -> None:
+    import time
+
+    release = threading.Event()
+    publisher = StageSpanPublisher(
+        enabled=True,
+        env_file=str(_env_file(tmp_path)),
+        http_post=lambda *args: release.wait(10),
+    )
+    begin = time.monotonic()
+    try:
+        for i in range(30):
+            publisher.publish("C1", f"1800.{i:02d}", START, STAGES)
+        assert time.monotonic() - begin < 2
+    finally:
+        release.set()
+
+
+def test_child_spans_never_outlast_the_turn_span_after_rounding() -> None:
+    stages = {"a": 0.001, "b": 0.001, "total_sec": 0.001}
+    turn = build_turn_span(TRACE, START, stages)
+    children = build_stage_spans(TRACE, START, stages)
+    assert max(int(c["endTimeUnixNano"]) for c in children) <= int(turn["endTimeUnixNano"])
+
+
+def test_turn_end_matches_last_child_end_for_awkward_floats() -> None:
+    stages = {"a": 0.1, "b": 0.2, "c": 0.7000000001, "total_sec": 0.5}
+    turn = build_turn_span(TRACE, START, stages)
+    children = build_stage_spans(TRACE, START, stages)
+    assert int(turn["endTimeUnixNano"]) >= int(children[-1]["endTimeUnixNano"])
+
+
+def test_thread_start_failure_is_counted_as_dropped(monkeypatch) -> None:
+    import pytest
+
+    from slack_cli_agent.observability.langfuse_stage_spans import BoundedSpawner
+
+    def no_start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", no_start)
+    spawner = BoundedSpawner(limit=1)
+    with pytest.raises(RuntimeError):
+        spawner(lambda: None)
+    assert spawner.dropped == 1
+    with pytest.raises(RuntimeError):
+        spawner(lambda: None)
