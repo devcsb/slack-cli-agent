@@ -52,10 +52,15 @@ RIPGREP_CONFIG_FILE = Path(__file__).resolve().parent.parent / "guard" / "ripgre
 #: guard/pretool/turn_budget.DEFAULT_WRAPUP_SEC; a test pins the two together.
 TURN_WRAPUP_SEC = 60
 
-#: Claude Code's MCP tool-call limit in ms when the parent sets none. Slow
-#: Snowflake/CSV tools run long inside, so the default would cut them off
-#: first.
-DEFAULT_MCP_TOOL_TIMEOUT_MS = "300000"
+#: Network waits in ms when the parent sets none. The MCP servers the
+#: installed profiles configure (arxiv, asta, github, slack_readonly) are web
+#: API calls. A bot with a long-running MCP tool, such as snowflake queries,
+#: sets MCP_TOOL_TIMEOUT in its own environment; the parent value wins.
+#: WEBFETCH_DEADLINE caps a WebFetch end to end and WEBFETCH_SILENCE caps the
+#: wait for data.
+DEFAULT_MCP_TOOL_TIMEOUT_MS = "10000"
+DEFAULT_WEBFETCH_DEADLINE_MS = "10000"
+DEFAULT_WEBFETCH_SILENCE_MS = "10000"
 
 
 #: Comma-separated extra names the turn ID is also exported under, read from
@@ -356,8 +361,11 @@ class ClaudeEnvironmentPolicy(EngineEnvironmentPolicy):
         # own Bash timeout ceiling for this turn.
         "TURN_WRAPUP_SEC",
         "BASH_MAX_TIMEOUT_MS",
-        # MCP tool-call limit; defaulted below when the parent sets none.
+        # MCP tool-call and WebFetch limits; defaulted below when the parent
+        # sets none.
         "MCP_TOOL_TIMEOUT",
+        "CLAUDE_CODE_WEBFETCH_DEADLINE_MS",
+        "CLAUDE_CODE_WEBFETCH_SILENCE_MS",
         "POST_CHANNEL",
         "TURN_TIER",
         "ADVISOR_CHANNELS",
@@ -470,6 +478,8 @@ class ClaudeEnvironmentPolicy(EngineEnvironmentPolicy):
             else:
                 env["CLAUDE_CODE_OAUTH_TOKEN"] = account[1]
         env.setdefault("MCP_TOOL_TIMEOUT", DEFAULT_MCP_TOOL_TIMEOUT_MS)
+        env.setdefault("CLAUDE_CODE_WEBFETCH_DEADLINE_MS", DEFAULT_WEBFETCH_DEADLINE_MS)
+        env.setdefault("CLAUDE_CODE_WEBFETCH_SILENCE_MS", DEFAULT_WEBFETCH_SILENCE_MS)
         env.update(self._tmp_env(claude=True))
         env.update(NON_INTERACTIVE_ENV)
         env.update(CLAUDE_SYNC_TASKS_ENV)
