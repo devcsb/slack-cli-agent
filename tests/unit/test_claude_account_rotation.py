@@ -22,7 +22,11 @@ from slack_cli_agent.engine.claude_accounts import (
     _RotatingRunner,
     parse_accounts,
 )
-from slack_cli_agent.engine.environment import STRICT_ACCOUNT_ENV, ClaudeEnvironmentPolicy
+from slack_cli_agent.engine.environment import (
+    ACCOUNT_PIN_ENV,
+    STRICT_ACCOUNT_ENV,
+    ClaudeEnvironmentPolicy,
+)
 from slack_cli_agent.engine.runner import EngineRunner, FallbackEngine
 from slack_cli_agent.engine.switcher import EngineSwitcher
 from slack_cli_agent.engine.transcript import claude_project_slug
@@ -360,3 +364,23 @@ def test_turn_runs_on_its_own_account_when_another_turn_rewrites_the_shared_file
     rotation.use = use_then_other_turn_switches  # type: ignore[method-assign]
     rotating.run(primary, _request())
     assert spawned == ["tok-company"]
+
+
+def test_retry_of_a_pinned_request_skips_the_account_found_limited(tmp_path) -> None:
+    """A later call of the same turn still carries the turn's pin; it must not try the limited account again."""
+    t = _setup(tmp_path, [9, 0, 0])
+    pinned = dataclasses.replace(_request(), engine_env={ACCOUNT_PIN_ENV: "company"})
+    assert t.fb.runner.run(t.primary, pinned).ok
+    assert t.seen == ["company", "personal"]
+    assert t.fb.runner.run(t.primary, pinned).ok
+    assert t.seen == ["company", "personal", "personal"]
+
+
+def test_pinned_return_attempt_to_the_first_account_is_kept_once_the_interval_passed(tmp_path) -> None:
+    now = [1000.0]
+    t = _setup(tmp_path, [9, 0, 0], clock=lambda: now[0])
+    t.fb.runner.run(t.primary, _request())
+    now[0] += 700
+    pinned = dataclasses.replace(_request(), engine_env={ACCOUNT_PIN_ENV: "company"})
+    assert t.fb.runner.run(t.primary, pinned).ok
+    assert t.seen[-1] == "company"
