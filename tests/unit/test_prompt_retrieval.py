@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -328,3 +329,46 @@ def test_warm_builds_the_index_before_the_first_retrieve(world, monkeypatch: pyt
     monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: calls.append(self) or real(self, *a, **k))
     assert len(retrieve("예열단어", config, owner_turn=True, index_cache=cache)) == 1
     assert calls == []
+
+
+def test_a_background_rebuild_does_not_undo_a_synchronous_owner_refresh(
+    ttl_world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, vault, clock = ttl_world
+    _write(vault / "Daily/d.md", "# d\n\n비공개낱말\n")
+    cache = IndexCache()
+    assert retrieve("비공개낱말", config, owner_turn=False, index_cache=cache) == []
+    started, release = threading.Event(), threading.Event()
+    real = retrieval._refresh
+
+    def gated(target, *args, **kwargs):
+        if target is not cache:  # the background copy waits while an owner turn refreshes synchronously
+            started.set()
+            assert release.wait(10)
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(retrieval, "_refresh", gated)
+    clock.now += 31
+    retrieve("비공개낱말", config, owner_turn=False, index_cache=cache)
+    assert started.wait(10)
+    assert len(retrieve("비공개낱말", config, owner_turn=True, index_cache=cache)) == 1
+    release.set()
+    cache.join_refresh()
+    assert cache._refreshed_owner is True
+    assert len(retrieve("비공개낱말", config, owner_turn=True, index_cache=cache)) == 1
+
+
+def test_a_late_warm_with_an_older_config_does_not_overwrite_the_turns_index(
+    ttl_world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_b, vault, _ = ttl_world
+    config_a = replace(config_b, max_bytes=config_b.max_bytes + 1)
+    _write(vault / "Topics/지식/a.md", "# a\n\n본문단어\n")
+    cache = IndexCache()
+    assert retrieve("본문단어", config_b, owner_turn=True, index_cache=cache)
+    walks: list[int] = []
+    real = retrieval._refresh
+    monkeypatch.setattr(retrieval, "_refresh", lambda *a, **k: walks.append(1) or real(*a, **k))
+    cache.warm(config_a, owner_turn=True)
+    assert walks == []
+    assert cache._refreshed_config == config_b

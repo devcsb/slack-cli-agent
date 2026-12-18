@@ -126,6 +126,7 @@ class IndexCache:
         self._refreshed_at: float | None = None
         self._refreshed_config: RetrievalConfig | None = None
         self._refreshed_owner = False
+        self._sync_generation = 0
         self._worker: threading.Thread | None = None
 
     def mark_refreshed(self, config: RetrievalConfig, owner_turn: bool) -> None:
@@ -147,7 +148,7 @@ class IndexCache:
         if self._worker is not None and self._worker.is_alive():
             return
         self._worker = threading.Thread(
-            target=self._rebuild, args=(config, owner_turn or self._refreshed_owner),
+            target=self._rebuild, args=(config, owner_turn or self._refreshed_owner, self._sync_generation),
             name="retrieval-refresh", daemon=True,
         )
         self._worker.start()
@@ -157,12 +158,15 @@ class IndexCache:
         if self.needs_blocking_refresh(config, owner_turn):
             _refresh(self, config, owner_turn)
             self.mark_refreshed(config, owner_turn)
+            self._sync_generation += 1
         elif self.is_stale(config):
             self.refresh_in_background(config, owner_turn)
 
     def warm(self, config: RetrievalConfig, owner_turn: bool = True) -> None:
         """Builds the index ahead of the first turn. A turn arriving meanwhile waits on the lock as it would cold."""
         with self._lock:
+            if self._refreshed_at is not None and config != self._refreshed_config:
+                return  # a turn built the index with the config read after this one; do not swap it back
             self.ensure_fresh(config, owner_turn)
 
     def join_refresh(self, timeout: float = 10.0) -> None:
@@ -170,7 +174,7 @@ class IndexCache:
         if worker is not None:
             worker.join(timeout)
 
-    def _rebuild(self, config: RetrievalConfig, owner_turn: bool) -> None:
+    def _rebuild(self, config: RetrievalConfig, owner_turn: bool, generation: int) -> None:
         try:
             shadow = IndexCache()
             shadow.docs = dict(self.docs)
@@ -179,6 +183,8 @@ class IndexCache:
             log.warning("검색 색인 백그라운드 갱신에 실패했다", exc_info=True)
             return
         with self._lock:
+            if generation != self._sync_generation:
+                return  # a synchronous refresh finished meanwhile; this copy is older and may lack its notes
             self.docs = shadow.docs
             self.read_failures = shadow.read_failures
             self.mark_refreshed(config, owner_turn)
