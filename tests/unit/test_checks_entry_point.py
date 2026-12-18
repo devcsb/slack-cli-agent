@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -476,6 +477,69 @@ def test_a_venv_that_cannot_be_built_for_the_newest_interpreter_warns_and_keeps_
     done = _run([str(repo / "tools" / "prepush-tests.sh")], cwd=repo, env=env)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "가상환경을 만들지 못해" in done.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_a_tree_that_already_passed_is_not_tested_again(tmp_path: Path) -> None:
+    repo = _gate_repo(tmp_path)
+    bindir, log = _recording_uv(tmp_path)
+    env = _env(bindir, log)
+    env["PREPUSH_BASE_REF"] = "origin/absent"
+    first = _run([str(repo / "tools" / "prepush-tests.sh")], cwd=repo, env=env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    ran_first = _calls(log)
+    second = _run([str(repo / "tools" / "prepush-tests.sh")], cwd=repo, env=env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _calls(log) == ran_first
+    assert "이미 통과" in second.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_a_failed_tree_is_tested_again_on_the_next_push(tmp_path: Path) -> None:
+    repo = _gate_repo(tmp_path)
+    bindir, log = _recording_uv(tmp_path)
+    uv = bindir / "uv"
+    uv.write_text(
+        uv.read_text(encoding="utf-8").replace("exit 0\n", '[ "$1" = run ] && exit 1\nexit 0\n'),
+        encoding="utf-8",
+    )
+    env = _env(bindir, log)
+    env["PREPUSH_BASE_REF"] = "origin/absent"
+    first = _run([str(repo / "tools" / "prepush-tests.sh")], cwd=repo, env=env)
+    assert first.returncode != 0
+    ran_first = len(_calls(log))
+    second = _run([str(repo / "tools" / "prepush-tests.sh")], cwd=repo, env=env)
+    assert second.returncode != 0
+    assert len(_calls(log)) > ran_first
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_a_suite_that_runs_past_the_limit_is_killed_and_blocks_the_push(tmp_path: Path) -> None:
+    repo = _gate_repo(tmp_path)
+    bindir, log = _recording_uv(tmp_path)
+    pid_file = tmp_path / "child-pid"
+    uv = bindir / "uv"
+    uv.write_text(
+        uv.read_text(encoding="utf-8").replace(
+            "exit 0\n", f'case "$*" in *tests/unit*) sleep 300 & echo $! > {pid_file}; wait;; esac\nexit 0\n'
+        ),
+        encoding="utf-8",
+    )
+    env = _env(bindir, log)
+    env["PREPUSH_BASE_REF"] = "origin/absent"
+    env["PREPUSH_TIMEOUT_SEC"] = "2"
+    done = _run([str(repo / "tools" / "prepush-tests.sh")], cwd=repo, env=env)
+    assert done.returncode != 0
+    assert "시간 제한" in done.stderr
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0)
+    pytest.fail("the suite's child process outlived the limit")
 
 
 def _job_block(name: str) -> str:
