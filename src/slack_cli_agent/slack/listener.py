@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from slack_cli_agent.config.channel import ChannelRegistry
@@ -35,6 +36,7 @@ from slack_cli_agent.slack.gate import ResponseGate
 from slack_cli_agent.slack.identity import BotIdentity
 from slack_cli_agent.slack.message_kind import HUMAN_SUBTYPES, MessageKind
 from slack_cli_agent.slack.names import DEFAULT_BOT_RETRY_INTERVAL_SEC
+from slack_cli_agent.slack.observe_log import ObserveLog, default_log_path
 from slack_cli_agent.slack.policy import ResponsePolicy, ThreadState, addresses_someone_else
 
 log = logging.getLogger(__name__)
@@ -67,6 +69,9 @@ class EventListener:
         owner_user_id: str = "",
     ) -> None:
         self._owner_user_id = owner_user_id
+        self._bus_dir: Path | None = None
+        self._bus_dir_warned = False
+        self._observe_log = ObserveLog()
         self._client = client
         self._channels = channel_registry
         self._gate = gate
@@ -83,6 +88,10 @@ class EventListener:
         self._clock = clock
         self._bot_user_retry_interval_sec = bot_user_retry_interval_sec
         self._is_bot = is_bot or (lambda _user_id: False)
+
+    def set_bus_dir(self, bus_dir: Path) -> None:
+        """Base directory for observe-only logs of channels without event_log."""
+        self._bus_dir = bus_dir
 
     def _bot_user_id(self, bot_id: str) -> str:
         """The bot user behind a bot_id-only message.
@@ -133,7 +142,37 @@ class EventListener:
             from_bot=bool(event.get("bot_id")),
         )
 
+    def _observed(self, event: Mapping[str, Any]) -> bool:
+        """Whether the channel is observe-only; logs the post if its sender is allowed.
+
+        Checked before any turn is built, so no path (mention, top-level,
+        thread, bot post) reaches a reply or a progress write.
+        """
+        channel = event.get("channel") or ""
+        config = self._channels.get(channel) if channel else None
+        if config is None or not config.observe_only:
+            return False
+        user = event.get("user") or ""
+        bot_id = event.get("bot_id") or ""
+        owner = self._owner_user_id
+        allowed = (
+            (bool(owner) and user == owner)
+            or (bool(user) and user in config.allowed_senders)
+            or (bool(bot_id) and bot_id in config.allowed_senders)
+        )
+        if allowed:
+            if config.event_log:
+                self._observe_log.append(event, Path(config.event_log).expanduser())
+            elif self._bus_dir is not None:
+                self._observe_log.append(event, default_log_path(self._bus_dir, channel))
+            elif not self._bus_dir_warned:
+                self._bus_dir_warned = True
+                log.warning("observe_only 채널에 event_log 도 기본 로그 디렉터리도 없어 기록하지 않는다 : %s", channel)
+        return True
+
     def from_app_mention(self, event: Mapping[str, Any]) -> RequestContext | None:
+        if self._observed(event):
+            return None
         # Slack's app_mention trigger guarantees the mention for anything
         # arriving straight off the socket, but a replayed or reconstructed
         # event does not, so a bot-authored event still has to name this bot.
@@ -257,6 +296,11 @@ class EventListener:
         return event
 
     def from_message(self, event: Mapping[str, Any]) -> RequestContext | None:
+        if self._observed(event):
+            return None
+        return self._message_context(event)
+
+    def _message_context(self, event: Mapping[str, Any]) -> RequestContext | None:
         event = self._owner_via_app(event)
         if event.get("channel_type") != "im" and self._named_only_in_blocks(event):
             return self.from_app_mention(event)
