@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import shutil
@@ -30,7 +31,7 @@ from slack_cli_agent.core.timezones import KST
 from slack_cli_agent.guard.finish_review import Turn, handoff, left_pending
 from slack_cli_agent.guard.plan_start import result_event
 
-OWNER = "U07CEJAV8"
+OWNER = os.environ.get("CRITERIA_EVAL_OWNER", "U0EXAMPLE1")
 HOME = Path.home()
 CORRECTION_RE = re.compile(
     r"왜|아니[야지]?\b|아니\s|다시|틀렸|잘못|못알아|말귀|안 ?했|안하|안쓰|포기|하라는거|미루는|"
@@ -310,6 +311,8 @@ def main() -> int:
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--n-pass", type=int, default=30)
     args = ap.parse_args()
+    if "CRITERIA_EVAL_OWNER" not in os.environ:
+        print("CRITERIA_EVAL_OWNER 가 없어 자리표시자 소유자로 판정한다. 실제 소유자 ID 를 지정한다", file=sys.stderr)
     state = HOME / f".{args.bot}"
     out_dir = state / "criteria_eval"
     out_dir.mkdir(exist_ok=True)
