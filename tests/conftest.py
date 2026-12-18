@@ -5,12 +5,14 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from git_support import git_admin_prefixes
+from thread_support import join_threads_started_by_test
 
 _REAL_HOME = Path.home()
 _ALLOWED_PREFIXES: list[str] = []
@@ -138,7 +140,12 @@ def close_sqlite_connections(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         return conn
 
     monkeypatch.setattr(sqlite3, "connect", recording_connect)
+    before = set(threading.enumerate())
     yield
+    if not join_threads_started_by_test(before):
+        # A thread still running may be mid-query on one of these connections; leaving
+        # them open leaks a file handle, closing them under it crashes the interpreter.
+        return
     for conn in opened:
         with contextlib.suppress(sqlite3.Error):
             conn.close()
