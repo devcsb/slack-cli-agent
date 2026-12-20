@@ -618,7 +618,7 @@ class ClaudeEngine(SdkTurnMixin, InteractiveTurnMixin, Engine):
 
     def _turn_mcp(self, request: EngineRequest) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
         servers = _claude_mcp_servers(
-            self.profile.mcp_servers, can_act=request.tools.can_act,
+            self.spawn_mcp_servers(), can_act=request.tools.can_act,
             is_owner=acts_for_owner(request), turn_context=request.turn_context,
         )
         attached = set(_attached_mcp_servers(request, servers))
