@@ -96,6 +96,54 @@ class SqliteJobQueue(SqliteRepository):
         )
         return None if row is None else str(row["user_id"] or "")
 
+    def running_job(self, channel: str, thread_ts: str) -> Job | None:
+        row = self._fetch_one(
+            """
+            SELECT id, payload, attempts, created_at, lease FROM jobs
+             WHERE channel = ? AND thread_ts = ? AND status = ?
+            """,
+            (channel, thread_ts, JobStatus.RUNNING.value),
+        )
+        return None if row is None else self._to_job(row, lease=str(row["lease"] or ""))
+
+    def absorb_queued(
+        self, channel: str, message_tss: Sequence[str], *, into_job_id: int | None = None,
+    ) -> list[RequestContext]:
+        """Completes the still-queued jobs of these messages as absorbed and returns their contexts."""
+        absorbed: list[RequestContext] = []
+        with self._transaction() as conn:
+            if into_job_id is not None and not self._is_running(conn, into_job_id):
+                # A requeued representative cannot carry the marks, so the
+                # messages stay queued and run on their own.
+                return absorbed
+            for message_ts in dict.fromkeys(message_tss):
+                row = conn.execute(
+                    "SELECT id, payload FROM jobs WHERE channel = ? AND message_ts = ? AND status = ?",
+                    (channel, message_ts, JobStatus.QUEUED.value),
+                ).fetchone()
+                if row is None:
+                    continue
+                conn.execute(
+                    "UPDATE jobs SET status = ?, finished_at = ?, failure = ? WHERE id = ?",
+                    (JobStatus.COMPLETED.value, self._now(), ABSORBED_FAILURE, row["id"]),
+                )
+                absorbed.append(RequestContext.from_json(row["payload"]))
+            if absorbed and into_job_id is not None:
+                self._record_absorbed_on(conn, into_job_id, absorbed)
+        return absorbed
+
+    @staticmethod
+    def _is_running(conn: sqlite3.Connection, job_id: int) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM jobs WHERE id = ? AND status = ?", (job_id, JobStatus.RUNNING.value),
+        ).fetchone() is not None
+
+    def _record_absorbed_on(self, conn: sqlite3.Connection, job_id: int, absorbed: Sequence[RequestContext]) -> None:
+        row = conn.execute("SELECT payload FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        rep = RequestContext.from_json(row["payload"])
+        rep = with_queue_absorbed(rep, self._absorbed_targets(rep, absorbed))
+        conn.execute("UPDATE jobs SET payload = ? WHERE id = ?", (rep.to_json(), job_id))
+
     def request_stop(self, channel: str, thread_ts: str, requester: str) -> bool:
         """The condition carries the dedupe: a second call for the same claim updates nothing."""
         cursor = self._execute(

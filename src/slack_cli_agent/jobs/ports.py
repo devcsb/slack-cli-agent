@@ -110,6 +110,21 @@ class JobQueue(Protocol):
     def running_requester(self, channel: str, thread_ts: str) -> str | None:
         """The requester of the job running on this thread, or None when none is running."""
 
+    def running_job(self, channel: str, thread_ts: str) -> Job | None:
+        """The job running on this thread with its current lease, or None when none is running."""
+
+    def absorb_queued(
+        self, channel: str, message_tss: Sequence[str], *, into_job_id: int | None = None,
+    ) -> list[RequestContext]:
+        """Completes the queued jobs of these messages as absorbed into the running turn.
+
+        With `into_job_id`, the absorbed reaction targets are also stored on that running job's
+        payload, so a requeue or a retry of it still settles them.
+
+        Returns the contexts of the rows it changed; a message with no queued
+        row (already claimed or finished) is skipped.
+        """
+
     def request_stop(self, channel: str, thread_ts: str, requester: str) -> bool:
         """Marks the running job of this thread, started by `requester`, as stopped by the user.
 
