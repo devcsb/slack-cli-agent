@@ -15,6 +15,7 @@ from .agent_definition import ADVISOR_NAME, AGENT_NAME_RE
 from .agent_definition import AgentDefinition as AgentDefinition
 from .default_agents import default_agents
 from .paths import StatePaths
+from .research_routing import gemini_research
 from .secret_ref import resolve_mapping
 
 EXAMPLE_SUFFIX = ".example.json"
@@ -96,6 +97,9 @@ def _parse_advisor(value: Any) -> str | None:
             raise ConfigError("엔진 설정의 advisor.model 은 문자열이어야 한다")
         return model.strip() or DEFAULT_ADVISOR_MODEL
     raise ConfigError("엔진 설정의 advisor 는 false 나 {\"model\": ...} 여야 한다")
+
+
+LOOKUP_NAME = "lookup"
 
 
 @dataclass(frozen=True)
@@ -767,7 +771,7 @@ class Profile:
         return problems
 
     def agents_for(
-        self, spec: EngineSpec, *, engine_takes_subagents: bool,
+        self, spec: EngineSpec, *, engine_takes_subagents: bool, research_engine_types: frozenset[str] = frozenset(),
     ) -> Mapping[str, AgentDefinition]:
         """The subagents a turn on `spec` can call.
 
@@ -776,7 +780,8 @@ class Profile:
         the profile drops that default, and `"agents": false` drops all of
         them. The advisor takes the engine's advisor model and is absent when
         the engine has none. `agent_models` then overrides the model of any
-        worker in the merged table, the advisor included.
+        worker in the merged table, the advisor included. An empty
+        `research_engine_types` leaves the lookup worker as it is.
         """
         merged: dict[str, AgentDefinition] = {}
         advisor_model = spec.advisor_model_for(engine_takes_subagents)
@@ -790,7 +795,10 @@ class Profile:
                     definition = replace(definition, model=advisor_model)
                 if name in self.agents:
                     continue
-                merged[name] = self._for_this_bot(definition)
+                definition = self._for_this_bot(definition)
+                if name == LOOKUP_NAME and (research := gemini_research(self, research_engine_types)) is not None:
+                    definition = replace(definition, prompt=definition.prompt + research.clause())
+                merged[name] = definition
         merged.update({name: self._with_slots_filled(definition) for name, definition in self.agents.items()})
         for name, model in self.agent_models.items():
             if name in merged:
