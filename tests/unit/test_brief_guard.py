@@ -109,3 +109,45 @@ def test_rendered_brief_for_an_investigating_worker_passes_the_stop_check() -> N
     branch = {"source": "channels.json", "goal": "키 값 확인", "returns": "값"}
     assert brief_guard.has_stop(plan_gate.delegation_brief(branch, frozenset(), "probe"))
     assert not brief_guard.has_stop(plan_gate.delegation_brief(branch, frozenset(), "handoff"))
+
+
+def _branch(source: str) -> dict[str, str]:
+    return {"source": source, "goal": "멘션 경로 확인", "returns": "사례 목록"}
+
+
+@pytest.mark.parametrize("worker", ["probe", "analyst", "lookup"])
+def test_planner_template_source_examples_pass_brief_guard_on_the_first_try(tmp_path: Path, worker: str) -> None:
+    from slack_cli_agent.config import planner_workers
+    from slack_cli_agent.guard.pretool import plan_gate
+
+    for example in planner_workers.INVESTIGATOR_SOURCE_EXAMPLES:
+        brief = plan_gate.delegation_brief(_branch(example), frozenset(), worker)
+        assert brief_guard.missing_parts(brief) == []
+        assert _Turn(tmp_path).check(worker, brief) is None
+
+
+def test_planner_prompt_carries_the_source_rule_only_with_workers() -> None:
+    from slack_cli_agent.config.planner_workers import SOURCE_RULE
+    from slack_cli_agent.guard import plan_start
+
+    assert SOURCE_RULE in plan_start.planner_prompt(True)
+    assert SOURCE_RULE not in plan_start.planner_prompt(False)
+
+
+@pytest.mark.parametrize("worker", ["probe", "analyst", "lookup"])
+def test_prose_only_source_brief_is_left_as_is_and_denied(tmp_path: Path, worker: str) -> None:
+    from slack_cli_agent.guard.pretool import plan_gate
+
+    brief = plan_gate.delegation_brief(_branch("봇 운영 로그"), frozenset(), worker)
+    assert "범위: 봇 운영 로그 /" in brief
+    result = _Turn(tmp_path).check(worker, brief)
+    assert result is not None and result.deny and result.match == "조회 대상"
+
+
+def test_delegation_note_teaches_the_target_and_stop_condition_brief_guard_checks() -> None:
+    from slack_cli_agent.prompt.library import PromptLibrary
+
+    note = PromptLibrary(Path("/does/not/exist")).text("FLOW_DELEGATION_NOTE")
+    assert "종료 조건" in note and "검색어" in note
+    example = "찾으면 멈춘다. 조회 5회 이내"
+    assert note.count(example) == 1 and brief_guard.has_stop(example)
