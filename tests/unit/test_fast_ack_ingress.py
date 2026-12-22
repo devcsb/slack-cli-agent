@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -24,7 +25,9 @@ from slack_cli_agent.config.channel import ChannelConfig, ChannelRegistry
 from slack_cli_agent.config.paths import StatePaths
 from slack_cli_agent.config.settings import RuntimeSettings
 from slack_cli_agent.core.context import RequestContext
-from slack_cli_agent.core.fast_ack_wiring import ack_claims_for
+from slack_cli_agent.core.fast_ack_wiring import ack_claims_for, fast_ack_for
+from slack_cli_agent.core.pipeline_ack import AckTarget
+from slack_cli_agent.core.spawn import InlineTaskSpawner
 from slack_cli_agent.engine.runner import EngineRunner
 from slack_cli_agent.slack.gate import ResponseGate
 from slack_cli_agent.slack.listener import EventListener
@@ -149,6 +152,35 @@ class TestWiring:
     def test_defaults(self) -> None:
         settings = RuntimeSettings()
         assert settings.fast_ack is False and settings.fast_ack_timeout_sec == 6.0
+        assert settings.fast_ack_min_chars == 20
+
+    def test_the_short_request_cutoff_is_a_setting(self) -> None:
+        assert RuntimeSettings().override({"fast_ack_min_chars": 0}).fast_ack_min_chars == 0
+
+    def test_the_built_service_drops_a_short_request_before_the_pipeline_is_asked(self, tmp_path: Path) -> None:
+        asked: list[str] = []
+        target = AckTarget(post=lambda _text: "1.0")
+
+        def ack_target(ctx: RequestContext) -> AckTarget:
+            asked.append(ctx.text)
+            return target
+
+        pipeline = SimpleNamespace(ack_target=ack_target)
+        app: Any = SimpleNamespace(
+            settings=RuntimeSettings(fast_ack=True, fast_ack_min_chars=10),
+            profile=SimpleNamespace(paths=StatePaths.for_bot("x", home=tmp_path)),
+            pipeline=lambda: pipeline, client=object(), audit=lambda: SimpleNamespace(record=lambda *_a, **_k: None),
+        )
+        service = fast_ack_for(app, InlineTaskSpawner())
+        assert service is not None
+        short, long = make_ctx(text="응 고마워"), make_ctx(text="다음 주 일정을 정리해서 알려줘")
+        assert service._ack_target(short) is None
+        assert service._ack_target(long) is target
+        assert asked == [long.text]
+
+    def test_with_fast_ack_off_no_ack_service_is_built(self) -> None:
+        app: Any = SimpleNamespace(settings=RuntimeSettings(), profile=SimpleNamespace(paths=None))
+        assert fast_ack_for(app, InlineTaskSpawner()) is None
 
     def test_the_profile_settings_block_turns_it_on(self) -> None:
         assert RuntimeSettings().override({"fast_ack": True, "fast_ack_timeout_sec": 4}).fast_ack is True
