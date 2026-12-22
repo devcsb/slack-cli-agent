@@ -111,3 +111,25 @@ class MainAckSection(PromptSection):
 
     def render(self, ctx: CompositionContext) -> str:
         return ctx._library_or_raise().text("MAIN_ACK_NOTE")
+
+
+#: What a resumed auto-resume turn is told: no new plan, no repeated delegation.
+CONTINUATION_NOTE = (
+    "\n\n이번 턴은 직전 턴이 남긴 일을 이어받는 자동 이어받기 턴이다.\n"
+    "- 계획을 새로 세우지 않는다. planner 를 부르지 않는다\n"
+    "- 직전 턴에서 이미 끝난 조회·위임 결과는 이 대화 위에 있다. "
+    "같은 작업자나 같은 조회를 다시 시작하지 않고 그 결과를 그대로 쓴다\n"
+    "- 남은 일은 직전 답이 미룬 항목과 아직 끝나지 않은 갈래다. 하나도 빠뜨리지 않고 그것만 한다\n"
+    "- 답에는 이번에 끝낸 남은 일의 결과를 쓴다. 직전 답으로 이미 게시한 내용은 되풀이하지 않는다. "
+    "게시하지 못한 앞 결과가 있으면 함께 쓴다\n"
+)
+
+
+class ContinuationSection(PromptSection):
+    """CONTINUATION_NOTE, given only on an auto-resume turn."""
+
+    def applies_to(self, ctx: CompositionContext) -> bool:
+        return ctx.continuation
+
+    def render(self, ctx: CompositionContext) -> str:
+        return CONTINUATION_NOTE

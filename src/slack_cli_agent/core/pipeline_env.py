@@ -50,7 +50,7 @@ from ..reliability.restart import REQUEST_RECEIVED_AT_ENV, TURN_ID_ENV
 from ..routing.route_activation import RouteActivation
 from ..routing.workflow_router import gemini_shadow
 from ..session.awaiting import AwaitingPort
-from .context import RequestContext
+from .context import RequestContext, is_continuation
 from .errors import ConfigError
 from .pipeline_ports import (
     AgentTableEngine,
@@ -220,6 +220,19 @@ class EngineEnvMixin:
         chat = config is not None and (config.chat == "active" or config.mode == "chat")
         return self._plan_gate_responses > 0 and flow_applies(tier, chat=chat)
 
+    def _plan_gate_applies(
+        self, tier: str, config: ChannelConfig | None, tools: ToolSelection | None,
+        routed: tuple[RequestContext, bool] | None,
+    ) -> bool:
+        """A continuation that resumes its session goes on under the earlier plan: no gate, no planner call.
+
+        A new session holds none of that work, so it plans as any turn does. A step ledger keeps the
+        flow on: its approval gate follows the turn that wrote it.
+        """
+        if tools is None or not self._can_delegate(tools) or not self._plan_flow_on(tier, config):
+            return False
+        return self._plan_steps or routed is None or not (routed[1] and is_continuation(routed[0]))
+
     def _plan_gate_env(
         self,
         tier: str,
@@ -231,7 +244,7 @@ class EngineEnvMixin:
 
         `routed` is the request and whether its session resumes; with it, a workflow the profile
         activated adds the env of its existing path (routing/route_activation)."""
-        if tools is None or not self._can_delegate(tools) or not self._plan_flow_on(tier, config):
+        if not self._plan_gate_applies(tier, config, tools, routed):
             return {}
         env = {PLAN_GATE_ENV: str(self._plan_gate_responses)}
         env.update(self._short_call_env(routed))

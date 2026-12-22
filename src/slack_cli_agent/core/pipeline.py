@@ -81,7 +81,7 @@ from .markers import is_closing_reply, take_nowatch_tag, take_recipient_tag
 from .mcp_routing import encode_servers, select_mcp_servers
 from .meta_turn import meta_turn_for
 from .pipeline_ack import IntakeAckStageMixin
-from .pipeline_compose import compose_turn_prompt
+from .pipeline_compose import compose_turn_prompt, continued
 from .pipeline_deps import (
     AckOptions,
     PeopleLookups,
@@ -1190,7 +1190,7 @@ class RequestPipeline(EngineEnvMixin, ReplyStageMixin, IntakeAckStageMixin, Plan
             request_header=with_header, excerpts=turn.excerpts if with_header else "",
             session_header=with_header and (not resumed or not keeps_opening),
         )
-        return compose_turn_prompt(self._composer, composition_ctx, turn.retrieval_audit)
+        return compose_turn_prompt(self._composer, continued(composition_ctx, turn.ctx, resumed), turn.retrieval_audit)
 
     def _instruction_fingerprint(
         self,

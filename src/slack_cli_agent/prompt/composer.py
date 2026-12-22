@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
-from .flow_sections import FlowSection, MainAckSection
+from .flow_sections import ContinuationSection, FlowSection, MainAckSection
 from .knowledge import (
     KNOWLEDGE_SELECTED,
     LEARN_MARK,
@@ -107,7 +107,7 @@ _SESSION_SECTIONS = (
 )
 #: Sections whose text follows this one message, so a resumed turn needs the
 #: current value: the header of every turn carries them.
-_TURN_SECTIONS = (TurnTierSection, SilenceRuleSection, AskerSection, PresentPeopleSection)
+_TURN_SECTIONS = (TurnTierSection, SilenceRuleSection, AskerSection, PresentPeopleSection, ContinuationSection)
 
 
 #: What hoisting keeps out of the header's reach: ReviewFormatSection follows one message
