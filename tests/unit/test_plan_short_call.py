@@ -1,7 +1,8 @@
-"""A bare call or greeting skips the planner and the repeat-lookup block."""
+"""A bare call, greeting or complaint skips the planner and the repeat-lookup block."""
 
 from __future__ import annotations
 
+import io
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 from slack_cli_agent.core.pipeline_env import EngineEnvMixin
 from slack_cli_agent.core.pipeline_plan_prestart import PlanStageMixin
+from slack_cli_agent.engine.environment import ClaudeEnvironmentPolicy
 from slack_cli_agent.guard import plan_short, plan_start
 from slack_cli_agent.guard.finish_checks import Turn, gave_up, unable_unlooked
 
@@ -45,11 +47,59 @@ def test_repeat_lookup_block_only_off_for_short_call(rule) -> None:
         assert rule(normal)
 
 
-@pytest.mark.parametrize(("awaiting", "expected"), [(False, True), (True, False)])
-def test_pipeline_keeps_planner_while_awaiting_reply(awaiting: bool, expected: bool) -> None:
-    pipeline: Any = SimpleNamespace(_call_names=NAMES, _awaiting=SimpleNamespace(is_awaiting=lambda *_: awaiting))
-    ctx: Any = SimpleNamespace(text="신지", files=(), channel="D1", thread_ts="1.0")
-    assert EngineEnvMixin._is_short_call(pipeline, ctx) is expected
+FEEDBACK_TEXTS = [
+    "느려", "느림", "너무 느려", "<@U1> 진짜 느리네..", "신지 느려", "신지야 답답해", "느려 신지야", "아 또 느려ㅠㅠ",
+    "응답이 너무 느려요", "별로야", "느려터졌어", "와 대박", "헐", "헐..", "ㅋㅋㅋ", "ㅠㅠ", "에휴", "하... 답답하네",
+    "고마워", "수고했어!", "잘했어", "최고다", "너무하네", "어이없네", "아하 그렇구나", "안녕 신지", "좋은 아침",
+]
+DIRECTIVE_TEXTS = [
+    "꺼줘", "배포해", "고쳐", "다시 해", "올려", "해줘", "빨리", "빨리 해", "해", "느려 고쳐",
+    "느려, 다시 해", "느린 거 고쳐", "고마워 근데 꺼줘", "대박 올려", "별로야 다시", "답답하니까 올려",
+    "왜?", "왜", "왜 느려", "왜 이렇게 느려?", "느려진 원인 봐", "진짜?", "정말?", "또?", "뭐야", "그래서?",
+    "?", "...", "이상해", "안 돼", "틀렸어", "아니", "어", "응", "ㅇㅇ", "ㅇㅋ", "오케이", "좋아", "좋네", "굿",
+    "ㄱㄱ", "늦어", "머지", "",
+]
+
+
+@pytest.mark.parametrize("text", FEEDBACK_TEXTS)
+def test_short_complaint_is_feedback(text: str) -> None:
+    assert plan_short.kind(text, NAMES) == plan_short.FEEDBACK
+
+
+@pytest.mark.parametrize("text", DIRECTIVE_TEXTS)
+def test_directive_or_unsure_keeps_the_planner(text: str) -> None:
+    assert plan_short.kind(text, NAMES) == ""
+
+
+@pytest.mark.parametrize(("text", "has_context"), [("느려", True), ("신지", False)])
+def test_hook_tells_only_a_complaint_to_answer_directly(
+    tmp_path, monkeypatch, capsys, text: str, has_context: bool,
+) -> None:
+    monkeypatch.setenv(plan_start.PLAN_GATE_ENV, "1")
+    monkeypatch.setenv(plan_start.AGENT_DELEGATION_ENV, "1")
+    monkeypatch.setenv(plan_short.SHORT_CALL_ENV, plan_short.kind(text, NAMES))
+    data = {"transcript_path": str(tmp_path / "t.jsonl"), "prompt": text}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(data)))
+    assert plan_start.main(["plan_start"]) == 0
+    assert (plan_short.FEEDBACK_CONTEXT[:8] in capsys.readouterr().out) is has_context
+
+
+def _pipeline(awaiting: bool) -> Any:
+    fake: Any = SimpleNamespace(_call_names=NAMES, _awaiting=SimpleNamespace(is_awaiting=lambda *_: awaiting))
+    fake._short_call_kind = lambda ctx: EngineEnvMixin._short_call_kind(fake, ctx)
+    return fake
+
+
+@pytest.mark.parametrize(("text", "awaiting", "files", "expected"), [
+    ("신지", False, (), {plan_short.SHORT_CALL_ENV: plan_short.CALL}),
+    ("느려", False, (), {plan_short.SHORT_CALL_ENV: plan_short.FEEDBACK}),
+    ("느려", True, (), {}),
+    ("느려", False, ("a.png",), {}),
+    ("고쳐", False, (), {}),
+])
+def test_pipeline_short_call_env(text: str, awaiting: bool, files: tuple[str, ...], expected: dict[str, str]) -> None:
+    ctx: Any = SimpleNamespace(text=text, files=files, channel="D1", thread_ts="1.0")
+    assert EngineEnvMixin._short_call_env(_pipeline(awaiting), (ctx, False)) == expected
 
 
 @pytest.mark.parametrize(("flag", "expected"), [({}, True), ({plan_short.SHORT_CALL_ENV: "1"}, False)])
@@ -57,3 +107,8 @@ def test_prestart_skipped_for_short_call(flag: dict[str, str], expected: bool) -
     pipeline: Any = SimpleNamespace(_plan_prestart=True, _engine=SimpleNamespace(serving_name=lambda: "claude"))
     env = {plan_start.PLAN_GATE_ENV: "1", plan_start.AGENT_DELEGATION_ENV: "1", **flag}
     assert PlanStageMixin._plan_prestart_applies(pipeline, env) is expected
+
+
+def test_the_flag_reaches_the_hooks_through_the_engine_environment() -> None:
+    env = ClaudeEnvironmentPolicy("bot").build({plan_short.SHORT_CALL_ENV: plan_short.FEEDBACK})
+    assert env[plan_short.SHORT_CALL_ENV] == plan_short.FEEDBACK
